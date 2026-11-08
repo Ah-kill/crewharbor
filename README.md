@@ -1,12 +1,57 @@
 # Engineering Platform
 
-Internal platform for managing client applications and working on them with Claude Code.
-Developers sign in, pick a client, application and environment, open a workspace on a
-branch, and work with Claude in a browser IDE: plan, execute, review the diff, commit,
-push and open a pull request. Works on desktop and on a phone.
+**One secure place where an agency's developers work on their clients' applications with Claude Code,
+from a laptop or a phone.**
+
+A developer signs in, picks a client's application, and opens a **workspace**: a private copy of the
+code on a branch, running in its own sealed container. Inside it they have a code editor, a terminal,
+and Claude, the AI assistant. They describe a change, Claude writes a plan, the developer approves it,
+Claude makes the change, and the developer reviews, commits, pushes and opens a pull request.
+Clients never sign in.
+
+> **New here? Read [How it works](docs/00-how-it-works.md)** first. It has flowcharts for every step:
+> how things are organised, who can do what, a developer's day, what happens when Claude runs, and how
+> it stays safe.
+
+```mermaid
+flowchart LR
+    A["Sign in<br/>password + 2-step code"] --> B["Pick client<br/>and application"]
+    B --> C["Open a workspace<br/>(own container, own branch)"]
+    C --> D["Ask Claude<br/>Plan mode"]
+    D --> E["Approve the plan<br/>Claude makes the change"]
+    E --> F["Review the diff"]
+    F --> G["Commit, push,<br/>pull request"]
+    E -. "risky command?" .-> H["You allow or deny"]
+    H -.-> E
+```
+
+**What it gives you over running Claude Code on a laptop:**
+
+- **Separation:** each workspace runs in its own container and sees only its own code. Internet
+  access is limited to allowed sites.
+- **Access control:** roles per client, application and environment. Production needs explicit access.
+- **Safe AI:** every command Claude wants to run is checked. Risky ones wait for you, and pushing or
+  reading credentials is always blocked.
+- **Own credentials:** each developer uses their own Claude key or subscription and their own GitHub
+  token, stored encrypted. AWS access is short-lived and issued per run.
+- **Accountability:** an audit log of every action, a cost dashboard and monthly budgets.
+
+```mermaid
+flowchart LR
+    Dev["Developer<br/>browser"] --> Web["Web app"] --> API["API server<br/>checks everything"]
+    API --> DB[("Postgres")]
+    API --> Box["Workspace container<br/>code + Claude Code"]
+    Box --> Proxy["Egress proxy<br/>allowed sites only"]
+    Proxy --> Ant["Anthropic"]
+    API --> GH["GitHub"]
+    API --> AWS["Client AWS<br/>short-lived access"]
+```
+
+## Documentation
 
 | Document | For |
 |----------|-----|
+| [docs/00-how-it-works.md](docs/00-how-it-works.md) | **Start here.** What the app does and every flow, explained with diagrams |
 | [docs/01-architecture-and-research.md](docs/01-architecture-and-research.md) | Design, threat model, and what is built versus the original target |
 | [docs/02-what-to-ask-clients.md](docs/02-what-to-ask-clients.md) | Onboarding a client: repositories, AWS role, what we need from them |
 | [docs/03-deployment.md](docs/03-deployment.md) | Running it on a server and reaching it from your phone (Caddy or Tailscale), backups |
@@ -29,7 +74,8 @@ push and open a pull request. Works on desktop and on a phone.
 | Browser terminal into the workspace container | Built |
 | AWS access broker: per-environment role, short-lived credentials, optional session policy | Built |
 | Usage and cost dashboard | Built |
-| Monthly Claude budgets per developer (org default + override) | Built; enforcement at run start being wired (see [docs/04](docs/04-api.md#budgets)) |
+| Monthly Claude budgets per developer (org default + override), checked before every run | Built |
+| Recovery after a restart (interrupted runs and setups), shared workspaces | Built |
 | Audit log with filters and CSV export | Built |
 | Phone layout, home "continue where you left off" | Built |
 | Production serving, deployment guide (VM + Caddy, Tailscale) | Built |
