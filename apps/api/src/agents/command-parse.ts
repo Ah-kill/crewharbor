@@ -69,6 +69,15 @@ interface Scan {
 
 const MAX_DEPTH = 6;
 
+/** Index of the quote that ends a `$'..'` string whose text starts at `start`; -1 if there is none. */
+function ansiEnd(s: string, start: number): number {
+  for (let i = start; i < s.length; i++) {
+    if (s[i] === '\\') i++;
+    else if (s[i] === "'") return i;
+  }
+  return -1;
+}
+
 /** Finds the end of a `$(`-style group starting after the opening paren; returns the index of `)`. */
 function matchParen(s: string, start: number): number {
   let depth = 1;
@@ -85,6 +94,17 @@ function matchParen(s: string, start: number): number {
     }
     if (quote === '"') {
       if (c === '"') quote = null;
+      else if (c === '$' && s[i + 1] === '(') {
+        const end = matchParen(s, i + 2);
+        if (end < 0) return -1;
+        i = end;
+      }
+      continue;
+    }
+    if (c === '$' && s[i + 1] === "'") {
+      const end = ansiEnd(s, i + 2);
+      if (end < 0) return -1;
+      i = end;
       continue;
     }
     if (c === '"' || c === "'") quote = c;
@@ -111,7 +131,7 @@ function scan(input: string, ps: boolean): Scan {
     if (!inWord) return;
     const w = { text: cur, dynamic: curDynamic, expands: curExpands, glob: curGlob };
     if (pendingRedirect) {
-      if (pendingRedirect === 'out' && !/^(\/dev\/null|&\d*-?|\d)$/.test(w.text)) out.writes = true;
+      if (pendingRedirect === 'out' && !/^(\/dev\/null|&\d+-?|&-)$/.test(w.text)) out.writes = true;
       pendingRedirect = null;
     } else {
       words.push(w);
@@ -248,8 +268,21 @@ function scan(input: string, ps: boolean): Scan {
       i = end;
       continue;
     }
+    if (!ps && c === '$' && next === "'") {
+      // $'..' has escapes, \' among them. The text is not decoded, so the word counts as dynamic.
+      const end = ansiEnd(s, i + 2);
+      if (end < 0) {
+        out.broken = true;
+        break;
+      }
+      cur += s.slice(i + 2, end);
+      curDynamic = true;
+      inWord = true;
+      i = end;
+      continue;
+    }
     if (c === '$') {
-      if (/[A-Za-z_{@*#?$!0-9'"-]/.test(next ?? '')) curDynamic = true; // $'..' and $".." are expansions too
+      if (/[A-Za-z_{@*#?$!0-9["-]/.test(next ?? '')) curDynamic = true; // $".." is an expansion too
       cur += c;
       inWord = true;
       continue;
@@ -279,13 +312,15 @@ function scan(input: string, ps: boolean): Scan {
         if (s[i + 1] === '&') {
           // >&2, >&- : descriptor duplication; ">& file" also writes, caught by the word check.
           i++;
+          while (s[i + 1] === ' ' || s[i + 1] === '\t') i++;
           cur = '&';
           inWord = true;
         }
         pendingRedirect = 'out';
       } else {
+        // `<> file` creates the file when it is not there.
+        pendingRedirect = next === '>' ? 'out' : 'in';
         if (next === '&' || next === '>') i++;
-        pendingRedirect = 'in';
       }
       continue;
     }
@@ -336,12 +371,12 @@ const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'busy
 const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
   exec: new Set(['-a']),
-  nice: new Set(['-n', '--adjustment']),
-  timeout: new Set(['-s', '--signal', '-k', '--kill-after']),
   stdbuf: new Set(['-i', '-o', '-e']),
   ionice: new Set(['-c', '-n', '-p']),
-  xargs: new Set(['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '--max-args', '--max-procs', '--delimiter', '--arg-file', '-i']),
-  watch: new Set(['-n', '--interval', '-d']),
+  watch: new Set(['-n', '--interval']),
+  time: new Set(['-f', '--format', '-o', '--output']),
+  strace: new Set(['-o', '-e', '-p', '-s', '-u', '-E', '-a', '-O', '-S', '-P', '-I', '-b', '-X']),
+  ltrace: new Set(['-o', '-e', '-p', '-s', '-u', '-a', '-A', '-D', '-F', '-l', '-n', '-w', '-x']),
   npx: new Set(['-p', '--package', '-c', '--call']),
   bunx: new Set(['-p', '--package']),
   pnpx: new Set(['-p', '--package']),
@@ -350,8 +385,52 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   doppler: new Set([]),
 };
 
-/** Wrappers that run exactly the named program, unchanged. xargs does too, but adds arguments. */
-const TRANSPARENT = new Set(['command', 'builtin', 'nice', 'timeout', 'xargs']);
+interface WrapperOptions {
+  /** Short options without a value, which can be combined (`-0r`). */
+  flags: string;
+  /** Short options with a value, attached (`-n1`) or as the next word (`-n 1`). */
+  values?: string;
+  /** Short options whose value can only be attached (`-i{}`). */
+  attached?: string;
+  longFlags?: string[];
+  longValues?: string[];
+}
+/**
+ * Wrappers that run exactly the named program, unchanged (xargs too, but it adds arguments), with
+ * every option they have. Which word is the program depends on the options, so an unknown one means
+ * that the program is unknown.
+ */
+const TRANSPARENT: Record<string, WrapperOptions> = {
+  command: { flags: 'pvV' },
+  builtin: { flags: '' },
+  nice: { flags: '0123456789', values: 'n', longValues: ['adjustment'] },
+  timeout: { flags: 'vfp', values: 'sk', longFlags: ['verbose', 'foreground', 'preserve-status'], longValues: ['signal', 'kill-after'] },
+  xargs: {
+    flags: '0rtpxo',
+    values: 'InPdLsEa',
+    attached: 'iel',
+    longFlags: ['null', 'no-run-if-empty', 'verbose', 'interactive', 'exit', 'open-tty', 'show-limits', 'replace', 'eof', 'max-lines'],
+    longValues: ['max-args', 'max-procs', 'delimiter', 'arg-file', 'max-chars', 'process-slot-var'],
+  },
+};
+
+/** How many words an option takes up, its value included; 0 when the option is not known. */
+function optionLength(spec: WrapperOptions, option: string): number {
+  if (option.startsWith('--')) {
+    const [name = '', value] = option.slice(2).split(/=(.*)/s);
+    if (spec.longFlags?.includes(name)) return 1;
+    if (spec.longValues?.includes(name)) return value === undefined ? 2 : 1;
+    return 0;
+  }
+  for (let k = 1; k < option.length; k++) {
+    const letter = option[k]!;
+    if (spec.attached?.includes(letter)) return 1;
+    if (spec.values?.includes(letter)) return k === option.length - 1 ? 2 : 1;
+    if (!spec.flags.includes(letter)) return 0;
+  }
+  return 1;
+}
+
 const SYSTEM_PATH = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$/;
 
 /** Programs that run the program named after their own options. */
@@ -429,7 +508,8 @@ function resolve(input: Word[]): Resolved | null {
     }
     if (WRAPPERS.has(name)) {
       if (name === 'xargs') appended = true;
-      else if (!TRANSPARENT.has(name)) indirect = true;
+      const spec = Object.hasOwn(TRANSPARENT, name) ? TRANSPARENT[name] : undefined;
+      if (!spec) indirect = true;
       const valueOpts = WRAPPER_VALUE_OPTS[name] ?? new Set<string>();
       // timeout DURATION cmd, flock FILE cmd: one positional argument before the program.
       let positional = name === 'timeout' || name === 'flock' ? 1 : 0;
@@ -445,8 +525,10 @@ function resolve(input: Word[]): Resolved | null {
           j++;
           continue;
         }
-        if (t.startsWith('-') && t.length > 1) {
-          j += valueOpts.has(t) ? 2 : 1;
+        if (t.startsWith('-') && (t.length > 1 || name === 'env')) {
+          const length = spec ? optionLength(spec, t) : valueOpts.has(t) ? 2 : 1;
+          if (!length) dynamic = true;
+          j += length || 1;
           continue;
         }
         if (positional > 0) {
@@ -456,6 +538,10 @@ function resolve(input: Word[]): Resolved | null {
         }
         break;
       }
+      // One of the words before the program can become several (`xargs -n {1,rm} cat` runs rm).
+      const before = words.slice(i + 1, j);
+      if (before.some((x) => x.expands || x.glob)) dynamic = true;
+      if (before.some((x) => x.dynamic)) indirect = true;
       // npx -y pkg@1.2 -> program "pkg"
       if (j >= words.length) return { argv: [name], envPrefix, dynamic };
       i = j;

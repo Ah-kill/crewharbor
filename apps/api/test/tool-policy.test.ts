@@ -453,6 +453,41 @@ describe('planning runs and files of Claude Code itself', () => {
     }
   });
 
+  it('reads quotes, redirections and wrapper options the way the shell does', () => {
+    const planning = (command: string, tool = 'Bash') => decideTool(repo, tool, { command }, undefined, { planning: true }).action;
+    for (const command of [
+      // $'..' has escapes, so the quote after a backslash does not end it.
+      "echo $'\\'' ; touch made #'", "echo $(echo $'\\'' ; touch made #')", "cat $'a\\'b' ; rm x #'",
+      // -i and -0I: which word is the program depends on knowing every option.
+      'echo x | xargs -i touch echo {}', 'ls | xargs -0I cat touch cat', 'ls | xargs --replace touch cat', 'ls | xargs --max-a 1 cat',
+      'ls | xargs -e touch cat', 'ls | xargs --unknown cat', 'timeout --unknown 5 cat a.ts', 'nice --unknown cat a.ts',
+      // The option's value can turn into more words, the program among them.
+      'ls | xargs -n {1,touch} cat', 'ls | xargs -n $N cat', 'timeout {5,touch} cat', 'timeout $T cat a.ts', 'timeout -k [15] 5 cat a.ts',
+      // Files written by a redirection.
+      'echo hi >& made', 'echo hi >&  made', 'echo hi > 5', 'cat <> made',
+      // Options that name a config file with further options, or write files.
+      'grep ---evil.cfg x src', 'grep --unknown-option x src', 'grep -Q x', 'tree -R -H . -L 1',
+    ]) expect(planning(command), command).toBe('ask');
+    for (const command of [
+      "echo $'a\\tb'", "echo 'it'\\''s'", 'ls src 2>&1', 'ls src >&2', 'ls src > /dev/null 2>&1', 'cat < a.ts',
+      'git ls-files | xargs -0 -n 1 cat', 'git ls-files | xargs -I {} cat {}', 'git ls-files | xargs -I% cat %', 'git ls-files | xargs -r0n1 wc -l',
+      'git ls-files | xargs --max-args=1 cat', 'git ls-files | xargs -i cat {}', 'timeout -k 5 10 cat a.ts', 'nice -n 5 cat a.ts', 'nice -10 cat a.ts',
+      "grep -rnE 'a|b' src --include='*.ts' --exclude-dir=node_modules", 'grep -A3 -B 2 x a.ts', 'grep -rne x src', 'grep --color=never -m1 x a.ts', 'tree -L 2 src',
+    ]) expect(planning(command), command).toBe('allow');
+    // PowerShell runs script blocks passed as arguments, so there the names say little.
+    for (const command of ['sort { rm x }', 'ls | cat -Path { rm x }', 'ls']) expect(planning(command, 'PowerShell'), command).toBe('ask');
+  });
+
+  it('finds the program behind wrapper options in every mode', () => {
+    for (const command of [
+      'echo x | xargs -i psql echo {}', 'ls | xargs -0I x psql x', 'watch -d psql ls', 'env - psql -c x', 'strace -o ls psql', "echo $'\\'' ; psql -c x #'",
+      'ls | xargs --unknown ls', 'timeout {5,node} ls',
+    ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
+    for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+
   it('system commands ask, words that only look like them do not', () => {
     for (const command of ['format C:', 'format.com /q d:', 'Format-Volume -DriveLetter D', 'Clear-Disk -Number 1', 'diskpart /s x.txt', 'mkfs.ext4 /dev/sda1']) {
       expect(decideTool(repo, 'PowerShell', { command }).action, command).toBe('ask');

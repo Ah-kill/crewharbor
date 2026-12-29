@@ -284,6 +284,19 @@ const isLong = (arg: string, ...names: string[]) => {
   return name.length > 2 && name.startsWith('--') && names.some((n) => `--${n}`.startsWith(name) || name.startsWith(`--${n}`));
 };
 
+/**
+ * The options of grep that only choose what to search and how to print it. A list of what is allowed,
+ * because Claude Code runs its own ugrep under this name, whose extra options read config files,
+ * run programs and write files.
+ */
+const GREP_SHORT = /^-([abcEFGHhILilnoPqRrsTUuvwxyZz0-9]*|[abcEFGHhILilnoPqRrsTUuvwxyZz]*[ABCDdefm].*)$/;
+const GREP_LONG = new Set([
+  'after-context', 'basic-regexp', 'before-context', 'binary-files', 'byte-offset', 'color', 'colour', 'context', 'count', 'exclude',
+  'exclude-dir', 'extended-regexp', 'files-with-matches', 'files-without-match', 'fixed-strings', 'ignore-case', 'include', 'include-dir',
+  'initial-tab', 'invert-match', 'line-number', 'line-regexp', 'max-count', 'no-filename', 'no-ignore-case', 'no-messages', 'null', 'only-matching',
+  'perl-regexp', 'quiet', 'recursive', 'regexp', 'silent', 'text', 'with-filename', 'word-regexp',
+]);
+
 function readOnlyProgram(c: ParsedCommand): boolean {
   const [prog = '', ...args] = c.argv;
   if (c.envPrefix || c.indirect) return false;
@@ -299,11 +312,10 @@ function readOnlyProgram(c: ParsedCommand): boolean {
     }
     case 'rg':
       return !args.some((a) => /^--(pre(-glob)?|hostname-bin)(=|$)/.test(a));
-    // Claude Code runs its own ugrep under these names, whose extra options run programs and write files.
     case 'grep':
     case 'egrep':
     case 'fgrep':
-      return !args.some((a) => isLong(a, 'filter', 'pager', 'view', 'save-config', 'config', 'index', 'query'));
+      return args.every((a) => !a.startsWith('-') || a === '--' || (a.startsWith('--') ? GREP_LONG.has(a.slice(2).split('=')[0]!) : GREP_SHORT.test(a)));
     // `-v 'a[$(cmd)]'` runs cmd.
     case 'printf':
     case 'test':
@@ -313,7 +325,8 @@ function readOnlyProgram(c: ParsedCommand): boolean {
     case 'sort':
       return !args.some((a) => /^-[a-zA-Z]*[oT]/.test(a) || isLong(a, 'output', 'compress-program', 'temporary-directory', 'random-source'));
     case 'tree':
-      return !args.some((a) => /^-[a-zA-Z]*o/.test(a) || a.startsWith('--output'));
+      // -R writes a 00Tree.html in every folder.
+      return !args.some((a) => /^-[a-zA-Z]*[oR]/.test(a) || a.startsWith('--output'));
     case 'file':
       return !args.some((a) => /^-[a-zA-Z]*[Cm]/.test(a) || isLong(a, 'compile', 'magic-file'));
     case 'date':
@@ -369,8 +382,9 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
   if ((flat.match(/\baws\s/gi)?.length ?? 0) > awsCalls.length) return ask('Cloud CLI command');
 
   if (ctx.protected || ctx.environmentKind === 'production' || ctx.planning) {
+    // PowerShell runs script blocks given as arguments (`sort { ... }`), so there a name says little.
     const readOnly =
-      analysis.commands.length > 0 &&
+      dialect === 'bash' && analysis.commands.length > 0 &&
       !analysis.writes && !analysis.substitution && !analysis.heredoc && !analysis.assigns &&
       analysis.commands.every(readOnlyProgram);
     if (!readOnly) {
