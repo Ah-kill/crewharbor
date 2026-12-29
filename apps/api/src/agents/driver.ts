@@ -57,7 +57,7 @@ export function agentEnv(home: string, auth: Record<string, string>): Record<str
     APPDATA: path.join(home, 'AppData', 'Roaming'),
     LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
     CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-    CLAUDE_AGENT_SDK_CLIENT_APP: 'engineering-platform/0.1',
+    CLAUDE_AGENT_SDK_CLIENT_APP: 'sandcrew/0.1',
     DISABLE_AUTOUPDATER: '1',
     ...auth,
   };

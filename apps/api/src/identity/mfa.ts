@@ -3,7 +3,7 @@ import type { Database, Queryable } from '../db/db.js';
 import type { Vault } from '../vault/vault.js';
 import { base32Encode, verifyTotp } from './mfa-totp.js';
 
-export const MFA_ISSUER = 'Engineering Platform';
+export const MFA_ISSUER = 'Sandcrew';
 export const RECOVERY_CODE_COUNT = 10;
 export const CHALLENGE_TTL_MINUTES = 5;
 export const CHALLENGE_MAX_ATTEMPTS = 5;

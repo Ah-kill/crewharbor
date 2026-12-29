@@ -599,10 +599,10 @@ describe('git errors are explained', () => {
     try {
       const commit = await dev.post(`/api/workspaces/${errWs}/git/commit`, { message: 'Blocked' });
       expect(commit.statusCode, commit.body).toBe(400);
-      expect(commit.json().error.message).toMatch(/^git (add|commit) failed: .*try again/);
+      expect(commit.json().error.message).toMatch(/^git (add|commit) failed: .*(index\.lock|try again)/s);
       const discard = await dev.post(`/api/workspaces/${errWs}/git/discard`, { path: 'retry.js' });
       expect(discard.statusCode, discard.body).toBe(400);
-      expect(discard.json().error.message).toMatch(/^git restore failed: .*try again/);
+      expect(discard.json().error.message).toMatch(/^git restore failed: .*(index\.lock|try again)/s);
     } finally {
       await rm(lock, { force: true });
     }

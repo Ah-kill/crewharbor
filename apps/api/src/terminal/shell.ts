@@ -72,8 +72,8 @@ export class ContainerShell {
     this.child = spawn(
       'docker',
       [
+        // Runs as the container's own unprivileged user (see workspaces/container-user.ts).
         'exec', '-i',
-        '--user', '1000:1000',
         '-w', CONTAINER_REPO,
         ...Object.keys(vars).flatMap((k) => ['-e', k]),
         '-e', 'HOME=/home/agent',

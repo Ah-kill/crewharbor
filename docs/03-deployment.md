@@ -10,7 +10,7 @@ covers two ways to reach it:
 
 Pick one. `WEB_ORIGIN` has to be the single URL people open, so do not run both for the same server.
 
-Files used here: [`deploy/engineering-platform.service`](../deploy/engineering-platform.service),
+Files used here: [`deploy/sandcrew.service`](../deploy/sandcrew.service),
 [`deploy/Caddyfile`](../deploy/Caddyfile), [`deploy/platform.env.example`](../deploy/platform.env.example).
 
 ## Why the platform is not in a container
@@ -53,11 +53,11 @@ Membership of the `docker` group is equivalent to root. The platform needs it, s
 of its own that nobody logs in as and that runs nothing else.
 
 ```bash
-sudo useradd --system --home-dir /var/lib/engineering-platform --create-home --shell /usr/sbin/nologin eplatform
-sudo usermod -aG docker eplatform
-sudo mkdir -p /var/lib/engineering-platform/workspaces /etc/engineering-platform
-sudo chown -R eplatform:eplatform /var/lib/engineering-platform
-sudo chmod 750 /var/lib/engineering-platform
+sudo useradd --system --home-dir /var/lib/sandcrew --create-home --shell /usr/sbin/nologin sandcrew
+sudo usermod -aG docker sandcrew
+sudo mkdir -p /var/lib/sandcrew/workspaces /etc/sandcrew
+sudo chown -R sandcrew:sandcrew /var/lib/sandcrew
+sudo chmod 750 /var/lib/sandcrew
 ```
 
 ### Postgres
@@ -70,7 +70,7 @@ leave a database on this machine without a password or listening on all interfac
 PGPASS=$(openssl rand -base64 30 | tr -d '/+=')
 echo "$PGPASS"   # goes into DATABASE_URL below
 sudo -u postgres psql -c "CREATE ROLE platform LOGIN CREATEROLE PASSWORD '$PGPASS';"
-sudo -u postgres createdb -O platform engineering_platform
+sudo -u postgres createdb -O platform sandcrew
 ```
 
 `CREATEROLE` is needed the first time only: the first migration creates the restricted
@@ -80,12 +80,12 @@ first start with `ALTER ROLE platform NOCREATEROLE;`.
 ## 2. Install and build
 
 ```bash
-sudo mkdir -p /opt/engineering-platform && sudo chown eplatform:eplatform /opt/engineering-platform
-sudo -u eplatform git clone https://github.com/YOUR_ORG/engineering-platform.git /opt/engineering-platform
-cd /opt/engineering-platform
-sudo -u eplatform npm ci
-sudo -u eplatform npm run build          # web app (apps/web/dist) + API (apps/api/dist)
-sudo -u eplatform npm run runtime:build  # the workspace image for the bundled Claude Code version
+sudo mkdir -p /opt/sandcrew && sudo chown sandcrew:sandcrew /opt/sandcrew
+sudo -u sandcrew git clone https://github.com/Ah-kill/sandcrew.git /opt/sandcrew
+cd /opt/sandcrew
+sudo -u sandcrew npm ci
+sudo -u sandcrew npm run build          # web app (apps/web/dist) + API (apps/api/dist)
+sudo -u sandcrew npm run runtime:build  # the workspace image for the bundled Claude Code version
 ```
 
 `npm run runtime:build` takes a few minutes. Without it the image is built the first time someone
@@ -94,19 +94,19 @@ opens a workspace, and that person waits.
 ## 3. Configuration
 
 ```bash
-sudo cp deploy/platform.env.example /etc/engineering-platform/platform.env
-sudo chown root:eplatform /etc/engineering-platform/platform.env
-sudo chmod 640 /etc/engineering-platform/platform.env
-sudo nano /etc/engineering-platform/platform.env
+sudo cp deploy/platform.env.example /etc/sandcrew/platform.env
+sudo chown root:sandcrew /etc/sandcrew/platform.env
+sudo chmod 640 /etc/sandcrew/platform.env
+sudo nano /etc/sandcrew/platform.env
 ```
 
 | Variable | Value | Why |
 |----------|-------|-----|
 | `WEB_ORIGIN` | the exact URL in the browser, e.g. `https://platform-host.your-tailnet.ts.net` | Every change from any other origin is refused |
 | `COOKIE_SECURE` | `true` | Sign-in cookie is only sent over HTTPS |
-| `DATABASE_URL` | `postgres://platform:PASSWORD@127.0.0.1:5432/engineering_platform` | Without it, an embedded database in a local folder is used |
+| `DATABASE_URL` | `postgres://platform:PASSWORD@127.0.0.1:5432/sandcrew` | Without it, an embedded database in a local folder is used |
 | `VAULT_KEY` | `openssl rand -base64 32`, generated once | Encrypts saved Anthropic keys, subscription tokens and GitHub tokens |
-| `WORKSPACES_DIR` | `/var/lib/engineering-platform/workspaces` (set in the unit) | Workspace checkouts; mounted into the containers |
+| `WORKSPACES_DIR` | `/var/lib/sandcrew/workspaces` (set in the unit) | Workspace checkouts; mounted into the containers |
 
 The unit file also sets `NODE_ENV=production`, `SERVE_WEB=true` (the API serves `apps/web/dist`
 with an SPA fallback and a Content-Security-Policy), `HOST=127.0.0.1` and `PORT=4000`. Only Caddy or
@@ -122,19 +122,19 @@ Other settings (budgets, container limits, session length) are listed in the [RE
 ## 4. Service
 
 ```bash
-sudo cp deploy/engineering-platform.service /etc/systemd/system/
+sudo cp deploy/sandcrew.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now engineering-platform
-journalctl -u engineering-platform -f      # watch it start; migrations run automatically
+sudo systemctl enable --now sandcrew
+journalctl -u sandcrew -f      # watch it start; migrations run automatically
 curl -s http://127.0.0.1:4000/api/health   # {"ok":true}
 ```
 
 Create your organization and first admin (prints a generated password):
 
 ```bash
-cd /opt/engineering-platform/apps/api
-sudo -u eplatform bash -c 'set -a; . /etc/engineering-platform/platform.env; set +a; \
-  node dist/cli/create-admin.js --org "So N So" --email you@example.com --name "Your Name"'
+cd /opt/sandcrew/apps/api
+sudo -u sandcrew bash -c 'set -a; . /etc/sandcrew/platform.env; set +a; \
+  node dist/cli/create-admin.js --org "Acme Agency" --email you@example.com --name "Your Name"'
 ```
 
 ## 5a. Public HTTPS with Caddy
@@ -148,7 +148,7 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --d
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
 sudo apt update && sudo apt install -y caddy
 
-sudo cp /opt/engineering-platform/deploy/Caddyfile /etc/caddy/Caddyfile
+sudo cp /opt/sandcrew/deploy/Caddyfile /etc/caddy/Caddyfile
 sudo nano /etc/caddy/Caddyfile        # your domain and e-mail
 sudo systemctl reload caddy
 ```
@@ -189,7 +189,7 @@ the platform, WebSockets included. It is reachable only by devices signed in to 
 Do **not** use `tailscale funnel`, which publishes the service to the whole internet.
 
 Set `WEB_ORIGIN=https://platform.<your-tailnet>.ts.net` and `COOKIE_SECURE=true`, then
-`sudo systemctl restart engineering-platform`. On each phone: install Tailscale, sign in, open
+`sudo systemctl restart sandcrew`. On each phone: install Tailscale, sign in, open
 the URL, and add it to the home screen.
 
 Tighten who can reach it with a Tailscale ACL (only your team's accounts to `tag:platform:443`), and
@@ -219,14 +219,14 @@ Two things to back up, plus one optional:
 2. **`VAULT_KEY`** (or the `vault.key` file if you did not set it). Without it a restored database
    has unreadable credentials. Keep it in your password manager, **not** in the same place as the
    dumps: together they decrypt every saved token.
-3. Optional: `/var/lib/engineering-platform/workspaces`. Checkouts can be recreated from GitHub, but
+3. Optional: `/var/lib/sandcrew/workspaces`. Checkouts can be recreated from GitHub, but
    uncommitted or unpushed work exists only there. Ask developers to push their branches.
 
 ```bash
-sudo mkdir -p /var/backups/engineering-platform && sudo chown postgres: /var/backups/engineering-platform
-sudo tee /etc/cron.d/engineering-platform-backup >/dev/null <<'EOF'
+sudo mkdir -p /var/backups/sandcrew && sudo chown postgres: /var/backups/sandcrew
+sudo tee /etc/cron.d/sandcrew-backup >/dev/null <<'EOF'
 # Daily database dump at 02:30, keep 14 days
-30 2 * * * postgres pg_dump -Fc engineering_platform > /var/backups/engineering-platform/db-$(date +\%F).dump && find /var/backups/engineering-platform -name 'db-*.dump' -mtime +14 -delete
+30 2 * * * postgres pg_dump -Fc sandcrew > /var/backups/sandcrew/db-$(date +\%F).dump && find /var/backups/sandcrew -name 'db-*.dump' -mtime +14 -delete
 EOF
 ```
 
@@ -239,11 +239,11 @@ A dump that only lives on the server it protects is not a backup.
 ```bash
 # 1. Restore the latest dump into a scratch database on the same server
 sudo -u postgres createdb -O platform ep_restore_test
-sudo -u postgres pg_restore --no-owner --role=platform -d ep_restore_test /var/backups/engineering-platform/db-YYYY-MM-DD.dump
+sudo -u postgres pg_restore --no-owner --role=platform -d ep_restore_test /var/backups/sandcrew/db-YYYY-MM-DD.dump
 
 # 2. Start a second copy of the platform against it, on another port, with the same VAULT_KEY
-cd /opt/engineering-platform/apps/api
-sudo -u eplatform bash -c 'set -a; . /etc/engineering-platform/platform.env; set +a; \
+cd /opt/sandcrew/apps/api
+sudo -u sandcrew bash -c 'set -a; . /etc/sandcrew/platform.env; set +a; \
   DATABASE_URL=${DATABASE_URL%/*}/ep_restore_test PORT=4901 WORKSPACES_DIR=/tmp/ep-restore SERVE_WEB=true \
   WEB_ORIGIN=http://127.0.0.1:4901 COOKIE_SECURE=false node dist/main.js'
 
@@ -260,12 +260,12 @@ only then run `pg_restore` into it.
 ## 8. Updating
 
 ```bash
-cd /opt/engineering-platform
-sudo -u eplatform git pull
-sudo -u eplatform npm ci
-sudo -u eplatform npm run build
-sudo systemctl restart engineering-platform    # migrations run on start
-journalctl -u engineering-platform -n 50
+cd /opt/sandcrew
+sudo -u sandcrew git pull
+sudo -u sandcrew npm ci
+sudo -u sandcrew npm run build
+sudo systemctl restart sandcrew    # migrations run on start
+journalctl -u sandcrew -n 50
 ```
 
 Restarting stops running Claude sessions, so pick a quiet moment. Take a `pg_dump` first when
@@ -274,9 +274,9 @@ the update contains new migrations (`apps/api/migrations`).
 To move to a newer Claude Code (new models, fixes):
 
 ```bash
-sudo -u eplatform npm run update:claude        # newest Agent SDK, rebuilt workspace image, API tests
-sudo -u eplatform npm run build
-sudo systemctl restart engineering-platform
+sudo -u sandcrew npm run update:claude        # newest Agent SDK, rebuilt workspace image, API tests
+sudo -u sandcrew npm run build
+sudo systemctl restart sandcrew
 ```
 
 Commit the resulting `package-lock.json` change in the repository rather than leaving the server
@@ -286,7 +286,7 @@ ahead of git, or the next `git pull` will conflict.
 
 - **Health:** `GET /api/health` returns `{"ok":true}` without signing in. Point an uptime checker at
   it (for Tailscale, a check running inside the tailnet, or a cron job on the server that mails you).
-- **Logs:** `journalctl -u engineering-platform -f` (JSON lines; `| jq` helps). Caddy writes to
+- **Logs:** `journalctl -u sandcrew -f` (JSON lines; `| jq` helps). Caddy writes to
   `/var/log/caddy/platform.log`. Everything security-relevant users do is also in the in-app
   **Audit log**.
 - **Spend:** the **Usage** page shows cost per day, developer, application and model. Admins see
@@ -301,8 +301,8 @@ ahead of git, or the next `git pull` will conflict.
 - [ ] `COOKIE_SECURE=true` and `WEB_ORIGIN` equal to the exact public URL.
 - [ ] Firewall: deny incoming except SSH (better: SSH only over Tailscale) and 80/443 for Caddy.
 - [ ] Postgres listens on localhost only, uses a long random password, and `pg_hba.conf` uses `scram-sha-256`.
-- [ ] `VAULT_KEY` is set from `platform.env` (mode 0640, root:eplatform), copied to the password manager, and stored apart from the database dumps.
-- [ ] The platform runs as the dedicated `eplatform` user. The `docker` group is root-equivalent: nobody else is in it, nobody logs in as this user, and it runs nothing else.
+- [ ] `VAULT_KEY` is set from `platform.env` (mode 0640, root:sandcrew), copied to the password manager, and stored apart from the database dumps.
+- [ ] The platform runs as the dedicated `sandcrew` user. The `docker` group is root-equivalent: nobody else is in it, nobody logs in as this user, and it runs nothing else.
 - [ ] Nothing mounts `/var/run/docker.sock` into a container.
 - [ ] Unattended security updates on (`sudo apt install unattended-upgrades`), and Docker/Node updated regularly.
 - [ ] Daily `pg_dump` copied off the machine, and a restore drill done.

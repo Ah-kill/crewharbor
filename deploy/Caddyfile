@@ -1,4 +1,4 @@
-# Caddy in front of the Engineering Platform: automatic HTTPS (Let's Encrypt) and a
+# Caddy in front of Sandcrew: automatic HTTPS (Let's Encrypt) and a
 # reverse proxy to the API, which also serves the web app (SERVE_WEB=true).
 # Install: sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 # Replace platform.example.com with your DNS name. It must point at this server, and

@@ -15,6 +15,7 @@ import { runGit } from '../src/git/git.js';
 import { buildApp } from '../src/http/app.js';
 import { MAX_TERMINALS_PER_WORKSPACE } from '../src/terminal/routes.js';
 import { Vault } from '../src/vault/vault.js';
+import { hostContainerUser } from '../src/workspaces/container-user.js';
 import { defaultImage, DockerRuntime, type WorkspaceRuntime } from '../src/workspaces/runtime.js';
 import { Client, PASSWORD, seedOrg, setup, WEB_ORIGIN } from './helpers.js';
 
@@ -254,13 +255,13 @@ describe.skipIf(!dockerUp)('terminal in a Docker workspace', () => {
     if (tmp) await rm(tmp, { recursive: true, force: true, maxRetries: 3 });
   }, 60_000);
 
-  it('opens a PTY shell in the container as uid 1000 in the checkout, with the environment variables', async () => {
+  it('opens a PTY shell in the container as the unprivileged workspace user, in the checkout, with the environment variables', async () => {
     const t = await connect(port, w.wsId, { origin: WEB_ORIGIN, cookie: w.devCookie }, '?cols=100&rows=30');
     if (!t.ok) throw new Error(`refused: ${t.status} ${t.body}`);
     try {
       expect(await t.run('echo $HOME', /^\/home\/agent$/m)).toBe('/home/agent');
       expect(await t.run('pwd', /^\/ws\/repo$/m)).toBe('/ws/repo');
-      expect(await t.run('id -u', /^\d+$/m)).toBe('1000');
+      expect(await t.run('id -u', /^\d+$/m)).toBe(String(hostContainerUser().uid));
       // The secret reaches the shell (26 characters + newline) but its value is redacted from the output.
       expect(await t.run('printf %s "$GREETING" | wc -c', /^\d+$/m)).toBe('26');
       expect(await t.run('echo "v=$GREETING"', /^v=\S+$/m)).toBe('v=[redacted]');

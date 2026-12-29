@@ -71,8 +71,8 @@ describe('TOTP (RFC 6238)', () => {
   });
 
   it('builds an otpauth URL authenticator apps understand', () => {
-    const url = otpauthUrl({ secret: 'ABC', issuer: 'Engineering Platform', account: 'dev@acme.test' });
-    expect(url).toBe('otpauth://totp/Engineering%20Platform:dev%40acme.test?secret=ABC&issuer=Engineering%20Platform&algorithm=SHA1&digits=6&period=30');
+    const url = otpauthUrl({ secret: 'ABC', issuer: 'Sandcrew', account: 'dev@acme.test' });
+    expect(url).toBe('otpauth://totp/Sandcrew:dev%40acme.test?secret=ABC&issuer=Sandcrew&algorithm=SHA1&digits=6&period=30');
   });
 
   it('makes high-entropy recovery codes and normalises what people type', () => {

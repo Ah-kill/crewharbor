@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { HttpError } from '../http/errors.js';
+import { hostContainerUser, identityMounts, isImageUser, userFlag, type ContainerUser } from './container-user.js';
 import { openTerminals } from './terminal-registry.js';
+
+export type { ContainerUser };
 
 /**
  * Where Claude Code runs for a workspace.
@@ -155,7 +158,7 @@ const HOST_ONLY_ENV = new Set([
 export const RUNTIME_REVISION = 'r5';
 
 export function defaultImage(claudeCodeVersion: string): string {
-  return `engineering-platform-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
+  return `sandcrew-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
 }
 const RUNTIME_DIR = fileURLToPath(new URL('../../../runtime/', import.meta.url));
 
@@ -185,6 +188,8 @@ export interface DockerRuntimeOptions {
   cpus: string;
   memory: string;
   pidsLimit: number;
+  /** Who the workspace container runs as. Default: the user that owns the checkouts (see container-user.ts). */
+  user?: ContainerUser;
 }
 
 export class DockerRuntime implements WorkspaceRuntime {
@@ -215,6 +220,15 @@ export class DockerRuntime implements WorkspaceRuntime {
       })
       .catch(() => undefined);
     return next;
+  }
+
+  private containerUser(): ContainerUser {
+    if (this.opts.user) return this.opts.user;
+    try {
+      return hostContainerUser();
+    } catch (err) {
+      throw new HttpError(503, 'runtime_unavailable', (err as Error).message);
+    }
   }
 
   static containerName(workspaceId: string) {
@@ -249,9 +263,9 @@ export class DockerRuntime implements WorkspaceRuntime {
     return `ep-net-${workspaceId}`;
   }
 
-  private static policyHash(policy: NetworkPolicy): string {
+  private static policyHash(policy: NetworkPolicy, user: ContainerUser): string {
     const hosts = policy.mode === 'restricted' ? [...BUILTIN_HOSTS, ...policy.hosts].map((h) => h.toLowerCase()).sort() : [];
-    return createHash('sha256').update(`${policy.mode}|${hosts.join(',')}|${RUNTIME_REVISION}`).digest('hex').slice(0, 16);
+    return createHash('sha256').update(`${policy.mode}|${hosts.join(',')}|${RUNTIME_REVISION}${isImageUser(user) ? '' : `|${userFlag(user)}`}`).digest('hex').slice(0, 16);
   }
 
   ensure(ws: WorkspaceDirs, network: NetworkPolicy = { mode: 'restricted', hosts: [] }): Promise<void> {
@@ -266,9 +280,10 @@ export class DockerRuntime implements WorkspaceRuntime {
     await separateGitDir(ws);
     const name = DockerRuntime.containerName(ws.id);
     const proxy = DockerRuntime.proxyName(ws.id);
-    const hash = DockerRuntime.policyHash(network);
+    const user = this.containerUser();
+    const hash = DockerRuntime.policyHash(network, user);
 
-    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "engineering-platform.policy"}}', name])
+    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "sandcrew.policy"}}', name])
       .then((s) => s.trim().split(' '), () => null);
     if (inspect && inspect[1] !== hash) {
       // Policy changed: rebuild the container and its network setup around the same files.
@@ -284,12 +299,12 @@ export class DockerRuntime implements WorkspaceRuntime {
     if (network.mode === 'restricted') {
       const net = DockerRuntime.networkName(ws.id);
       // --internal: no route to the outside world; the proxy is the only exit.
-      await this.docker(['network', 'create', '--internal', '--label', `engineering-platform.workspace=${ws.id}`, net]).catch(() => undefined);
+      await this.docker(['network', 'create', '--internal', '--label', `sandcrew.workspace=${ws.id}`, net]).catch(() => undefined);
       await this.docker(['rm', '-f', proxy]).catch(() => undefined);
       await this.docker([
         'run', '-d',
         '--name', proxy,
-        '--label', `engineering-platform.workspace=${ws.id}`,
+        '--label', `sandcrew.workspace=${ws.id}`,
         '--restart', 'unless-stopped',
         '--user', '1000:1000',
         '--cap-drop', 'ALL',
@@ -312,10 +327,10 @@ export class DockerRuntime implements WorkspaceRuntime {
     await this.docker([
       'run', '-d',
       '--name', name,
-      '--label', 'engineering-platform.workspace=' + ws.id,
-      '--label', 'engineering-platform.policy=' + hash,
+      '--label', 'sandcrew.workspace=' + ws.id,
+      '--label', 'sandcrew.policy=' + hash,
       '--init',
-      '--user', '1000:1000',
+      '--user', userFlag(user),
       '--cap-drop', 'ALL',
       '--security-opt', 'no-new-privileges',
       '--pids-limit', String(this.opts.pidsLimit),
@@ -326,6 +341,7 @@ export class DockerRuntime implements WorkspaceRuntime {
       '--mount', `type=bind,src=${ws.repo},dst=${CONTAINER_REPO}`,
       '--mount', `type=bind,src=${ws.gitDir},dst=/ws/git,readonly`,
       '--mount', `type=bind,src=${ws.home},dst=/home/agent`,
+      ...(await identityMounts(ws.root, user)),
       // Point the Docker Desktop host aliases at the container itself, so code in the
       // workspace cannot casually reach services on the developer's machine.
       '--add-host', 'host.docker.internal=127.0.0.1',

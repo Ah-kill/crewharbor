@@ -1,7 +1,7 @@
 # DRAFT: not yet deployed or tested in a real AWS account. Review before sending to a client.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Read-only cross-account role for the engineering platform. Lets the platform
+  Read-only cross-account role for Sandcrew. Lets the platform
   see infrastructure metadata and read CloudWatch logs. It cannot change
   anything, read secret values, read S3 object contents or read database items.
 
@@ -9,7 +9,7 @@ Parameters:
   PlatformAccountId:
     Type: String
     AllowedPattern: '^\d{12}$'
-    Description: AWS account ID of the engineering platform (we send this to you).
+    Description: AWS account ID of Sandcrew (we send this to you).
   ExternalId:
     Type: String
     MinLength: 16
@@ -17,7 +17,7 @@ Parameters:
     Description: Shared secret we generate per client, prevents confused-deputy misuse.
   RoleName:
     Type: String
-    Default: EngineeringPlatformReadOnly
+    Default: SandcrewReadOnly
   MaxSessionHours:
     Type: Number
     Default: 1

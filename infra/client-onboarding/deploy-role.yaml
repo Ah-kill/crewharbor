@@ -25,7 +25,7 @@
 # session policy preset; a session policy can only remove permissions, never add any.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  DRAFT deploy role for the engineering platform: deploys Lambda functions and
+  DRAFT deploy role for Sandcrew: deploys Lambda functions and
   CloudFormation stacks with a given name prefix, through a client-owned
   CloudFormation execution role. Cannot delete stacks or read secret values.
 
@@ -33,7 +33,7 @@ Parameters:
   PlatformAccountId:
     Type: String
     AllowedPattern: '^\d{12}$'
-    Description: AWS account ID of the engineering platform (we send this to you).
+    Description: AWS account ID of Sandcrew (we send this to you).
   ExternalId:
     Type: String
     MinLength: 16
@@ -41,7 +41,7 @@ Parameters:
     Description: Shared secret we generate per client, prevents confused-deputy misuse.
   RoleName:
     Type: String
-    Default: EngineeringPlatformDeploy
+    Default: SandcrewDeploy
   MaxSessionHours:
     Type: Number
     Default: 1

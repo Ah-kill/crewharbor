@@ -1,5 +1,5 @@
 {
-  "name": "engineering-platform",
+  "name": "sandcrew",
   "private": true,
   "workspaces": [
     "apps/*"
@@ -19,9 +19,7 @@
     "runtime:build": "npm run runtime:build --workspace apps/api"
   },
   "overrides": {
-    "monaco-editor": {
-      "dompurify": "3.4.17"
-    }
+    "dompurify": "3.5.2"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0"

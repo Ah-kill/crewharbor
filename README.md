@@ -1,4 +1,4 @@
-# Engineering Platform
+# Sandcrew
 
 **One secure place where an agency's developers work on their clients' applications with Claude Code,
 from a laptop or a phone.**
@@ -92,7 +92,7 @@ npm install
 
 # One-time: create your organization and the first admin.
 # Prints a generated password; or set ADMIN_PASSWORD (12+ characters) first.
-npm run create-admin -- --org "So N So" --email you@example.com --name "Your Name"
+npm run create-admin -- --org "Acme Agency" --email you@example.com --name "Your Name"
 
 # Start the API (port 4000) and the web app (port 5173)
 npm run dev
@@ -101,7 +101,7 @@ npm run dev
 Open http://localhost:5173 and sign in.
 
 To use a Postgres server, copy `apps/api/.env.example` to `apps/api/.env` and set `DATABASE_URL`
-(for example `postgres://platform:pass@localhost:5432/engineering_platform`). `.env` is git-ignored.
+(for example `postgres://platform:pass@localhost:5432/sandcrew`). `.env` is git-ignored.
 Migrations run automatically at startup. The database user needs `CREATEROLE` the first time,
 because the schema creates the restricted `platform_app` role.
 
@@ -113,10 +113,10 @@ because the schema creates the restricted `platform_app` role.
 | `DATA_DIR` | `.data/pg` | Embedded Postgres files (relative to `apps/api`) |
 | `VAULT_KEY` | unset | Base64 32-byte key that encrypts saved credentials. Unset = generated into `VAULT_KEY_FILE` |
 | `VAULT_KEY_FILE` | `.data/vault.key` | **Back this file up.** Saved keys and tokens cannot be decrypted without it |
-| `WORKSPACES_DIR` | `~/.engineering-platform/workspaces` | Where workspace checkouts live |
+| `WORKSPACES_DIR` | `~/.sandcrew/workspaces` | Where workspace checkouts live |
 | `WORKSPACE_RUNTIME` | `docker` | `docker`: one container per workspace. `local`: on the host, no isolation and no terminal (tests only) |
 | `WORKSPACE_CPUS` / `WORKSPACE_MEMORY` / `WORKSPACE_PIDS` | `2` / `4g` / `512` | Limits per workspace container |
-| `WORKSPACE_IMAGE` | `engineering-platform-workspace:<Claude Code version>` | Image to use instead of the built-in one |
+| `WORKSPACE_IMAGE` | `sandcrew-workspace:<Claude Code version>` | Image to use instead of the built-in one |
 | `AGENT_MAX_TURNS` / `AGENT_MAX_BUDGET_USD` | `80` / `10` | Limits per Claude run (monthly per-developer budgets are set in the app) |
 | `AGENT_MAX_MINUTES` | `30` | A Claude run is stopped after this many minutes |
 | `WORKSPACE_IDLE_MINUTES` | `120` | Containers of idle workspaces are stopped after this long (0 = never); they restart on next use |

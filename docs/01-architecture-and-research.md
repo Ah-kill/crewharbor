@@ -1,4 +1,4 @@
-# Engineering Platform: Phase 1 Architecture and Research
+# Sandcrew: Phase 1 Architecture and Research
 
 Status: revised 2026-11-05 after review (see section 0); implementation status updated 2026-11-07 (see "Current implementation" below).
 Scope: research, architecture, security model, tenancy, schema, roadmap, risks. Sections 1 to 12 are the original target design written before any code; where the code differs, the section below says so and wins.

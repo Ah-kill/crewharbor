@@ -1,4 +1,4 @@
-# How the Engineering Platform works
+# How Sandcrew works
 
 Start here if you are new to this project. This page explains what the application is for, the words it
 uses, and what happens at each step, with a diagram for each flow. Nothing here assumes you have read the
@@ -53,7 +53,7 @@ Clients never sign in. Only the agency's developers (2 to 3 people today) use it
 flowchart LR
     Dev["Developer<br/>(laptop or phone browser)"]
 
-    subgraph Platform["Engineering Platform (your server)"]
+    subgraph Platform["Sandcrew (your server)"]
         Web["Web app<br/>editor, chat, terminal"]
         API["API server<br/>checks every request"]
         DB[("Postgres<br/>users, apps, history,<br/>audit log")]
@@ -112,7 +112,7 @@ flowchart TD
 
 | Thing | What it is | Example |
 |-------|------------|---------|
-| **Organisation** | The agency. Everything belongs to it. | So N So |
+| **Organisation** | The agency. Everything belongs to it. | Acme Agency |
 | **Client** | A customer of the agency | Acme Ltd |
 | **Application** | One product of a client, with one GitHub repository | Acme website |
 | **Environment** | Where the application runs: development, staging, production. Each has its own variables, secrets and AWS role. Production is protected. | Acme website / staging |

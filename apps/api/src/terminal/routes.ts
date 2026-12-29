@@ -26,7 +26,7 @@ import { StreamRedactor } from './redact.js';
  * Browser to server: JSON text messages, {type:'input',data} and {type:'resize',cols,rows}.
  * Server to browser: raw terminal output as binary messages.
  *
- * The shell only ever runs in the container (uid 1000, no capabilities, the workspace's
+ * The shell only ever runs in the container (unprivileged user, no capabilities, the workspace's
  * network policy), never on the host. It gets the environment's variables but not the
  * developer's Claude or GitHub credentials. Terminal contents are never logged or audited.
  * Output passes through a redactor that replaces the environment's secret values (and the

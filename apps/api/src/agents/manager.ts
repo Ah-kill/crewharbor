@@ -435,7 +435,7 @@ export function systemPromptFor(ctx: RunContext, runtime: 'docker' | 'local'): s
   const l = ctx.labels;
   const strict = ctx.protected || ctx.environmentKind === 'production';
   const lines = [
-    'You are working inside the So N So engineering platform.',
+    'You are working inside a Sandcrew workspace.',
     `Client: ${l.client}. Application: ${l.application}. Environment: ${l.environment}. Branch: ${l.branch}.`,
     'Your working directory is an isolated checkout of this application only. Stay inside it.',
     'Do not push, change git remotes or edit git configuration: the developer reviews your changes and the platform commits and pushes them.',

@@ -219,7 +219,7 @@ Errors before the stream starts are normal JSON (`404` not your conversation or 
     Messages sent before the shell starts are queued (up to 200).
   - Server to browser: raw terminal output as **binary** frames. Status notices (starting the container,
     shell exited, idle) are written into the terminal itself.
-  - The shell runs in the workspace container as uid 1000 with the workspace's network policy, the
+  - The shell runs in the workspace container as an unprivileged user with the workspace's network policy, the
     environment's variables and short-lived AWS credentials (when configured), never the developer's
     Claude or GitHub credential.
   - Limits: 3 terminals per workspace (`409 too_many_terminals` before the upgrade, close code 4409 in a
