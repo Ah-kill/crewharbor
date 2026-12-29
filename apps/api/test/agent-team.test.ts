@@ -613,7 +613,9 @@ describe('with the real Claude Code and a stand-in for the Anthropic API', () =>
     await dev.post(`/api/workspaces/${wsId}/agent/approvals/${request.data.approvalId}`, { allow: true });
     const evs = await waitIdle(sessionId);
 
-    expect(toolsSeen.qa).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
+    // Except on Windows, Claude Code drops Grep and Glob for agents that have Bash: they search with
+    // grep and find there. Agents without Bash, such as the reviewer, must always keep both.
+    expect(toolsSeen.qa).toEqual(process.platform === 'win32' ? ['Read', 'Grep', 'Glob', 'Bash'] : ['Read', 'Bash']);
     expect(toolsSeen.reviewer).toEqual(['Read', 'Grep', 'Glob']);
     expect(existsSync(inRepo('new.txt'))).toBe(true);
     expect(existsSync(inRepo('build'))).toBe(false); // approved

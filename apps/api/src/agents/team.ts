@@ -39,6 +39,7 @@ const RUN_TOOLS = [...READ_TOOLS, 'Bash'] as const;
 /**
  * The tools each access level gets. `run` leaves out the editing tools, but a shell command
  * can still write files: a `run` teammate is told not to change any, it is not prevented.
+ * Outside Windows, Claude Code itself leaves Grep and Glob out for agents that have Bash.
  */
 export const ACCESS_TOOLS: Record<AgentAccess, readonly string[]> = {
   read: READ_TOOLS,
