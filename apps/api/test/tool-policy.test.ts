@@ -510,10 +510,15 @@ describe('planning runs and files of Claude Code itself', () => {
       'cat a | xargs -I -- rm -- src', 'cat a | xargs -I-- rm -- src', 'cat a | xargs --replace=-- rm -- src', 'cat a | xargs -I - rm -- src',
       // find -exec runs a command of its own, with everything that applies to one.
       'find . -name x -exec xargs -a {} rm \\;', 'find . -name x -exec xargs -a {} git reset \\;', 'find . -exec $TOOL {} \\;', "find . -exec sh -c 'knex migrate:latest' \\;",
-      "find . -exec sh -c '$TOOL' \\;", 'find . -execdir timeout $T knex {} +', 'cat a | xargs bash -o pipefail',
+      "find . -exec sh -c '$TOOL' \\;", 'find . -execdir timeout $T knex {} +',
+      // Where one -exec ends and the next begins has to be plain to see.
+      'find . -exec ls "$E" -exec knex migrate:latest \\;', "find . -exec ls $'\\073' -exec knex migrate:latest \\;", 'find . -exec flock + knex migrate:latest \\;', 'find . -exec ls',
+      'find . -exec git --namespace + clean -fd \\;', 'find . $E knex migrate:latest \\;', 'find . "$E" knex migrate:latest \\;', "find . $'\\x2dexec' knex migrate:latest \\;", 'find . {-exec,knex} x \\;',
+      // {} is a name from the disk: it must not pick what runs.
+      'find deploy -exec npm run {} \\;', "find . -exec sh -c 'cat {}' \\;", 'find . -exec {} \\;', 'find . -exec git {} \\;', 'cat a | xargs bash -o pipefail',
     ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
     for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build',
-      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', "find . -name '*.ts' -exec grep -l x {} +", "find . -name '*.ts' -exec sh -c 'wc -l \"$1\"' _ {} \\;", 'find src -name x.ts -exec npx prettier --check {} \\;', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
+      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', "find . -name '*.tmp' -exec rm {} +", 'find "$DIR" -name "$PATTERN" -type f', 'find . -name "*.ts" -exec git add {} \\; -exec wc -l {} +',  "find . -name '*.ts' -exec grep -l x {} +", "find . -name '*.ts' -exec sh -c 'wc -l \"$1\"' _ {} \\;", 'find src -name x.ts -exec npx prettier --check {} \\;', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
       'for f in *.ts; do wc -l "$f"; done', 'echo "pid $$"', 'constructor x']) {
       expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
     }

@@ -498,9 +498,11 @@ const FED_WITH_FILES = new Set([
 const FED_GIT = new Set(['add', 'diff', 'log', 'show', 'blame', 'ls-files', 'status', 'check-ignore', 'cat-file', 'rev-parse']);
 
 /** Whether what xargs reads can decide what the program does. `replaced` is the text it fills in (`{}`), if any. */
-function fedUnclear(name: string, args: string[], replaced: string | undefined): boolean {
+function fedUnclear(name: string, args: string[], replaced: string | undefined, byFind: boolean): boolean {
   // After `--` only file names can follow, so not -rf. It must not be what xargs fills in itself.
+  // What find gives starts with the folder it searches, so it is no option either.
   if (name === 'rm') {
+    if (byFind) return false;
     const end = args.indexOf('--');
     return end < 0 || (!!replaced && args.slice(0, end + 1).some((a) => a.includes(replaced)));
   }
@@ -549,15 +551,16 @@ interface Resolved {
   inner?: string;
 }
 
-function resolve(input: Word[]): Resolved | null {
+/** `byFind`: the words are what `find -exec` runs, with a file name in place of `{}`. */
+function resolve(input: Word[], byFind = false): Resolved | null {
   let words = input;
   let i = 0;
   let envPrefix = false;
   let dynamic = false;
   let indirect = false;
   /** Run by xargs, which adds what it reads to the arguments, or fills it in for `replaced`. */
-  let fed = false;
-  let replaced: string | undefined;
+  let fed = byFind && input.some((x) => x.text.includes('{}'));
+  let replaced: string | undefined = fed ? '{}' : undefined;
   while (i < words.length && PREFIX_WORDS.has(words[i]!.text)) i++;
   while (i < words.length && ASSIGNMENT.test(words[i]!.text)) {
     envPrefix = true;
@@ -591,7 +594,7 @@ function resolve(input: Word[]): Resolved | null {
         j++;
       }
       // Fed by xargs, a shell can be handed a script or `-c` and a command.
-      return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic: dynamic || fed };
+      return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic: dynamic || (fed && !byFind) };
     }
     if (name === 'coproc') return { argv: [name], envPrefix, dynamic: true };
     if (WRAPPERS.has(name)) {
@@ -672,7 +675,7 @@ function resolve(input: Word[]): Resolved | null {
     return {
       argv: [name, ...args.map((x) => x.text)],
       envPrefix,
-      dynamic: dynamic || (fed && fedUnclear(name, args.map((x) => x.text), replaced)),
+      dynamic: dynamic || (fed && fedUnclear(name, args.map((x) => x.text), replaced, byFind)),
       unknownArgs: fed || args.some((x) => x.dynamic || x.expands),
       globArgs: args.some((x) => x.glob),
       indirect,
@@ -730,7 +733,7 @@ export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth
       result.dynamic = true;
       return;
     }
-    const r = resolve(words);
+    const r = resolve(words, level > depth);
     if (!r) {
       result.assigns ||= words.some((w) => ASSIGNMENT.test(w.text));
       return;
@@ -743,10 +746,15 @@ export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth
       const args = r.args;
       for (let k = 0; k < args.length; k++) {
         if (!/^-(exec|execdir|ok|okdir)$/.test(args[k]!.text)) continue;
-        const from = k + 1;
-        while (k + 1 < args.length && !/^[;+]$/.test(args[k + 1]!.text)) k++;
-        read(args.slice(from, k + 1), level + 1);
+        const from = ++k;
+        // The end is `;`, or `+` right after `{}`. When it is missing or could be hidden, ask.
+        while (k < args.length && args[k]!.text !== ';' && !(args[k]!.text === '+' && args[k - 1]!.text === '{}')) k++;
+        if (k >= args.length || args.slice(from, k).some((x) => x.dynamic || x.expands)) result.dynamic = true;
+        read(args.slice(from, k), level + 1);
       }
+      // An expansion can be the -exec itself.
+      const ends = args.some((x) => x.text === ';' || x.text === '+');
+      if (args.some((x) => x.expands || (x.dynamic && ends))) result.dynamic = true;
     }
   };
   for (const seg of s.segments) read(seg.words, depth);
