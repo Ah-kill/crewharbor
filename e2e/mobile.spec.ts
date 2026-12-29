@@ -56,6 +56,21 @@ test.describe('on a phone', () => {
     await expect(page.locator('.msg.plan')).toContainText('Raise MAX_RETRIES to 5');
   });
 
+  test('a finished plan can be approved without scrolling', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await loginAs(page, 'dev');
+    await openWorkspace(page);
+    await page.getByRole('button', { name: 'New', exact: true }).tap();
+    await page.locator('.chat textarea').fill(`Explain the retry logic, take your time. ${'Payments that time out are tried again too few times. '.repeat(8)}`);
+    await page.getByRole('button', { name: 'Send' }).tap();
+    // The message box is small while Claude works and grows back over the chat at the end.
+    await expect(page.getByRole('button', { name: 'Stop' })).toBeVisible();
+    await expect(page.locator('.chat textarea')).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Send' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Approve and execute' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Approve and execute' })).toBeInViewport({ ratio: 1 });
+  });
+
   test('a team run is readable on a phone', async ({ page }) => {
     await loginAs(page, 'dev');
     await openWorkspace(page);

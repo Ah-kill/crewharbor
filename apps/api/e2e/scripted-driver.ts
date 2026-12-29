@@ -54,6 +54,8 @@ export class ScriptedDriver implements AgentDriver {
       yield { kind: 'tool_use', toolUseId: 't1', name: 'Read', input: { file_path: path.join(input.cwd, 'src/retry.js') } };
       const content = await readFile(path.join(input.cwd, 'src/retry.js'), 'utf8').catch(() => '');
       yield { kind: 'tool_result', toolUseId: 't1', isError: false, output: content };
+      // Long enough for the page to show that a run is going on, as a real one always is.
+      if (/take your time/i.test(input.prompt)) await new Promise((r) => setTimeout(r, 1500));
       await input.canUseTool('ExitPlanMode', { plan: '1. Raise MAX_RETRIES to 5 in src/retry.js\n2. Run the tests' }, opts);
       return;
     }

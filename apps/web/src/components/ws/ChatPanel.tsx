@@ -124,7 +124,7 @@ export function ChatPanel({ wsId, applicationId, link, defaultModel, onRunFinish
     if (el) following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 240;
   };
   const linkFocused = useRef<string>(null);
-  useEffect(() => {
+  const follow = () => {
     const el = scroller.current;
     if (!el || !following.current) return;
     el.scrollTop = el.scrollHeight;
@@ -134,8 +134,18 @@ export function ChatPanel({ wsId, applicationId, link, defaultModel, onRunFinish
     card.scrollIntoView({ block: 'nearest' });
     if (linkFocused.current !== link.key) card.focus({ preventScroll: true });
     linkFocused.current = link.key;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [events, link.key]);
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(follow, [events, link.key]);
+  // The chat gets shorter without new content too: when a run ends the message box grows back, and
+  // on a phone the keyboard opens. The end of the chat, often a button to press, stays in view.
+  const latestFollow = useRef(follow);
+  latestFollow.current = follow;
+  useEffect(() => {
+    const observer = new ResizeObserver(() => latestFollow.current());
+    if (scroller.current) observer.observe(scroller.current);
+    return () => observer.disconnect();
+  }, []);
 
   // What this conversation's events say. On its own this can be stale (a run interrupted by a
   // restart never wrote "idle"), so it only counts while the server confirms a run.
