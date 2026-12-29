@@ -1,4 +1,4 @@
-# Sandcrew: Phase 1 Architecture and Research
+# Crewharbor: Phase 1 Architecture and Research
 
 Status: revised 2026-11-05 after review (see section 0); implementation status updated 2026-11-07 (see "Current implementation" below).
 Scope: research, architecture, security model, tenancy, schema, roadmap, risks. Sections 1 to 12 are the original target design written before any code; where the code differs, the section below says so and wins.
@@ -44,7 +44,7 @@ to object storage, additional Git providers.
 
 ## 0. Decisions after review (2026-11-05)
 
-### 0.1 Your answers
+### 0.1 Answers that shaped the design
 
 | Question | Answer | Effect on the design |
 |----------|--------|----------------------|
@@ -54,16 +54,13 @@ to object storage, additional Git providers.
 | Run locally first | Yes, deployment later | Runs with `npm install` and `npm run dev`. Embedded Postgres (PGlite), so nothing else to install |
 | Database | Prefer none, local Postgres if needed | A database is needed (users, permissions, sessions, audit must be consistent under concurrent use). Local = PGlite, which *is* Postgres; switch to a server with `DATABASE_URL` |
 
-### 0.2 Claude: subscription login vs API key
+### 0.2 Claude: API keys only
 
-You asked whether the platform can use Claude Code the way you use it in your local terminal (subscription login) instead of paying for an API key.
+Each developer uses their own Anthropic API key. An earlier version could also store a token from a Claude
+subscription. That was removed: Anthropic's [legal page](https://code.claude.com/docs/en/legal-and-compliance) says
+developers "may not collect, store, or intermediate Claude.ai credentials or session tokens".
 
-- Technically yes. The workspace container can run the real Claude Code CLI, and each developer can sign in with their own subscription inside their own workspace. It behaves exactly like your local terminal.
-- The policy question is open. Anthropic's Agent SDK documentation says: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK." We are building an internal tool for our own staff, not a product for others, so this may be acceptable, but that is Anthropic's call, not ours. Ask Anthropic (or check the Team/Enterprise plan terms) before relying on it.
-- Hard rule either way: **one subscription per developer, never shared**, and the login token is stored encrypted per user and only mounted into that user's own workspace.
-- Cost: a subscription is a flat monthly fee per developer; API usage is pay-per-token, so heavy daily use can cost more. With budgets per developer and per app (already in the design) the API cost is predictable. A sensible path is to start on API keys with a small budget, measure real usage for two weeks, then compare against subscription pricing.
-
-Design result (D6): the agent runner supports both modes; API key or Bedrock is the default, and subscription mode is a per-developer setting that stays disabled until confirmed.
+API usage is paid per token, so runs have a cost limit and developers can have a monthly budget.
 
 ### 0.3 Hosting at this size
 
@@ -81,7 +78,7 @@ For 2-3 developers, the simplest safe layout is two small machines: one runs the
 | D3 | Modular monolith control plane (Fastify, one folder per module) plus a separate **execution worker** service. | Strict module boundaries now, extraction later. The worker is separate because it is the dangerous part. Fastify instead of NestJS: less framework for a 2-3 person team, simpler tests. |
 | D4 | The agent container never holds long-lived credentials. | Git tokens, AWS keys and the Anthropic key stay on the control plane or an egress proxy. The agent gets only short-lived, scoped, per-session grants. |
 | D5 | Drive Claude Code through the official **Claude Agent SDK** (fall back to the CLI in headless/stream-json mode). | Official, supported, streams tool events, supports permission callbacks and plan mode. |
-| D6 | The agent runner supports two auth modes per developer: **(a) the developer's own Claude subscription login** for the Claude Code CLI in their own workspace, and **(b) an Anthropic API key or Bedrock**. Mode (a) is off until Anthropic confirms it is allowed. Never one shared subscription. | Revised at your request (see 0.2). Anthropic's Agent SDK docs say third parties may not offer claude.ai login in products built on the SDK, so mode (b) is the default. |
+| D6 | Each developer uses **their own Anthropic API key**, never a shared one. | Revised: subscription logins were removed, see 0.2. |
 | D7 | MVP supports **GitHub only** and one AWS path (AssumeRole with ExternalId). Others sit behind adapter interfaces. | Six Git providers and every AWS auth variant at once is how this project stalls. |
 | D8 | Production AWS access is **read-only** in v1. Writes go through an explicit approval workflow in a later phase. | The spec's own risk list (prod deploys, IAM changes, deletes) is the largest blast radius. |
 | D9 | Email and password login (Argon2id, httpOnly session cookie). TOTP MFA comes next. OIDC/SSO can be added later behind the same session layer. | Revised: only your own 2-3 developers log in, so an identity provider is not worth the setup yet. |
@@ -527,5 +524,5 @@ Approval-required actions (v1 list): pushing, any write to an environment other 
 | Agent can create branches and commit from chat | Agent proposes, **control plane** commits and pushes after human approval |
 | Prefer reusing existing platforms | Reuse libraries and patterns, build the control plane; two of five are AGPL and one is BSL |
 | `kandev/kandev` | Actual repo is `kdlbs/kandev` |
-| Brief only covers attaching existing repos | Also supports creating new apps from templates (4.4), added at your request. Infrastructure is proposed as code but not applied in v1 |
+| Brief only covers attaching existing repos | Also supports creating new apps from templates (4.4). Infrastructure is proposed as code but not applied in v1 |
 | Implementation of Phases 1 and 2 right after the document | Held until you approve this document, then each phase gets its own design and plan |

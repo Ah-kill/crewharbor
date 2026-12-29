@@ -132,10 +132,15 @@ including parents of what they hold grants in, by name only).
 
 | Method | Path | Body | Response | Audit |
 |--------|------|------|----------|-------|
-| GET | `/me/settings` | | `{ authMode: 'api_key'\|'subscription', defaultModel, credentials: { anthropic_api_key, claude_oauth_token, github_token: { saved, hint?, updatedAt? } } }` plus `githubTokens` (see Recently added). Values are never returned | |
-| PUT | `/me/settings` | `{ authMode?, defaultModel? (model id or alias) }` | the settings | `settings.updated` |
-| PUT | `/me/credentials/:kind` | `{ value (1-4096) }`; `kind` = `anthropic_api_key` \| `claude_oauth_token` \| `github_token`. The format is checked per kind | `{ ok: true }`. `400` wrong format | `credential.saved` (`kind`, never the value) |
-| DELETE | `/me/credentials/:kind` | | `{ ok: true }` | `credential.deleted` |
+| GET | `/me/settings` | | `{ defaultModel, credentials: { anthropic_api_key, github_token: { saved, hint?, updatedAt? } } }` plus `githubTokens` (see Recently added). Values are never returned | |
+| PUT | `/me/settings` | `{ defaultModel? (model id or alias) }`; other keys are refused | `{ defaultModel }` | `settings.updated` |
+| PUT | `/me/credentials/:kind` | `{ value (1-4096) }`; `kind` = `anthropic_api_key` \| `github_token`. The format is checked per kind | `{ ok: true }`. `400` wrong format | `credential.saved` (`kind`, never the value) |
+| DELETE | `/me/credentials/:kind` | Also accepts the retired kind `claude_oauth_token` | `{ ok: true }` | `credential.deleted` |
+
+Claude runs on the user's own Anthropic API key. Claude.ai logins and subscription tokens are not
+accepted: sending the former `authMode` or `claude_oauth_token` is a `400`. A token saved before they
+were removed stays encrypted in the database but is never read; a run then answers `400` and asks for an
+API key.
 
 ## Agents: models, conversations, runs
 
@@ -145,9 +150,9 @@ including parents of what they hold grants in, by name only).
 | GET | `/system/claude-code` | any user | | `{ sdk, claudeCode, latestSdk \| null, updateAvailable }` | |
 | GET | `/me/recent` | any user | | Up to 12 of your workspaces you can still use, each with its latest conversation: `[{ id, branch, state, lastActiveAt, environmentId, applicationId, applicationName, clientName, environmentName, sessionId, sessionTitle, sessionUpdatedAt, sessionCount, running }]` | |
 | GET | `/workspaces/:id/agent/sessions` | workspace access | | `{ sessions: [{ id, title, model, authMode, costUsd, inputTokens, outputTokens, createdAt, updatedAt }] (yours, ≤50), running (anyone's run in this workspace), runningBy: { name, you } \| null, activeSessionId (only when the run is yours) }` | |
-| POST | `/workspaces/:id/agent/run` | workspace access (write) | `{ prompt (1-50,000), mode: 'plan'\|'execute', model?, sessionId? (continue a conversation) }` | `{ sessionId }` immediately; the run continues in the background, follow it with the event stream | `409` already running or a git operation in progress, `400` no Claude credential / workspace not ready, `404` unknown conversation. `agent.run.plan` / `agent.run.execute`. Short-lived AWS credentials are issued when the environment has a role (`aws.credentials.issued`) |
+| POST | `/workspaces/:id/agent/run` | workspace access (write) | `{ prompt (1-50,000), mode: 'plan'\|'execute', model?, sessionId? (continue a conversation) }` | `{ sessionId }` immediately; the run continues in the background, follow it with the event stream | `409` already running, a git operation in progress, or someone else has a terminal open in the workspace, `400` no Anthropic API key / workspace not ready, `404` unknown conversation. `agent.run.plan` / `agent.run.execute`. Short-lived AWS credentials are issued when the environment has a role (`aws.credentials.issued`) |
 | POST | `/workspaces/:id/agent/cancel` | workspace access | | `{ cancelled: boolean }` (pending approvals are refused) | |
-| POST | `/workspaces/:id/agent/approvals/:approvalId` | workspace access | `{ allow: boolean }` | `{ ok: true }` | `404` no such pending approval (answered, timed out after 15 min, or run ended) |
+| POST | `/workspaces/:id/agent/approvals/:approvalId` | workspace access | `{ allow: boolean }` | `{ ok: true }` | `404` no such pending approval (answered, timed out after 15 min, or run ended). `agent.tool.approved` / `agent.tool.rejected` |
 | DELETE | `/agent/sessions/:id` | your conversation, workspace access | | `{ ok: true }` (events deleted with it) | `404`, `409` while it is running. `agent.session.deleted` |
 
 ### Server-sent events: `GET /agent/sessions/:id/events`
@@ -169,15 +174,25 @@ data: {"id":"1042","kind":"text","data":{"text":"Reading the payment module…"}
 |------|------|
 | `user` | `{ prompt, mode, model }`, the developer's message |
 | `status` | `{ state: 'running', mode }` or `{ state: 'idle' }` (the run finished, failed or was stopped) |
-| `text` | `{ text }`, assistant text |
-| `tool_use` | `{ toolUseId, name, input }` |
-| `tool_result` | `{ toolUseId, isError, output }` (clipped, secrets redacted) |
+| `text` | `{ text, parentToolUseId? }`, assistant text |
+| `tool_use` | `{ toolUseId, name, input, parentToolUseId? }` |
+| `tool_result` | `{ toolUseId, isError, output, parentToolUseId? }` (clipped) |
 | `plan` | `{ plan }`, plan mode's proposed plan, waiting for *Approve and execute* |
-| `approval_request` | `{ approvalId, tool, input, reason }`; answer with the approvals endpoint |
+| `approval_request` | `{ approvalId, tool, input, reason, agent? }`; answer with the approvals endpoint |
 | `approval_decision` | `{ approvalId, allow }` |
-| `policy_denied` | `{ tool, input, reason }`, blocked by the tool policy without asking |
-| `result` | `{ isError, subtype, costUsd, inputTokens, outputTokens, durationMs, text? }`, end of a turn; cost is added to the conversation |
+| `policy_denied` | `{ tool, input, reason, agent? }`, blocked by the tool policy without asking |
+| `result` | `{ isError, subtype, costUsd, totalCostUsd?, inputTokens, outputTokens, durationMs, text? }`, end of a turn. `costUsd` is this run alone and is added to the conversation; `totalCostUsd` is Claude Code's own total since the conversation began |
 | `error` / `cancelled` | `{ message }` |
+
+Known secrets (the API key and the environment's secret values) are replaced by `[redacted]` in every
+event before it is stored.
+
+With an [agent team](#agent-team-srcagentsteam-routests-migration-016), the lead starts a teammate with a
+`tool_use` named `Agent` (`input.subagent_type` is the teammate, `input.description` and `input.prompt` its
+task). What the teammate says and does carries that call's id as `parentToolUseId`; events of several
+teammates can interleave. The call's `tool_result` is the teammate's report, inside some text Claude Code
+adds for the lead. `agent` is the teammate's name on approvals and refusals, and absent for the lead.
+Costs include the teammates; the token counts are the lead's only.
 
 Errors before the stream starts are normal JSON (`404` not your conversation or no workspace access).
 
@@ -225,8 +240,10 @@ Errors before the stream starts are normal JSON (`404` not your conversation or 
   - Limits: 3 terminals per workspace (`409 too_many_terminals` before the upgrade, close code 4409 in a
     race), closed after 60 minutes without input or output (close code 4000), ping every 30 seconds,
     output paused while the browser falls behind.
+  - While Claude works in the workspace for another person, terminals are refused (`409` before the upgrade,
+    close code 4409 with a reason in a race): the run has that person's API key in the container.
   - Close codes: 1000 normal / shell exited, 1001 server shutdown, 1003/1008 protocol error,
-    1011 container could not start, 4000 idle, 4409 too many terminals.
+    1011 container could not start, 4000 idle, 4409 too many terminals or another person's run.
 - Errors before the upgrade: `400 terminal_unavailable` (`WORKSPACE_RUNTIME=local`), `404`, `403`, `409`.
 - Audit: `terminal.opened` (`cols`, `rows`, number of variables) and `terminal.closed` (`reason`,
   `durationSec`). What is typed and shown is never logged.
@@ -345,7 +362,7 @@ errors are JSON, before any CSV is sent.
 `auth.login`, `auth.logout`, `auth.mfa`, `auth.password_changed`, `auth.session_revoked`,
 `auth.sessions_revoked`, `mfa.*`, `user.*`, `client.*`, `application.*`, `environment.*`, `grant.*`,
 `repository.connected`, `workspace.*`, `git.*`, `agent.run.plan`, `agent.run.execute`,
-`agent.session.deleted`, `terminal.opened`, `terminal.closed`, `variable.*`, `network.updated`,
+`agent.session.deleted`, `agent.tool.approved`, `agent.tool.rejected`, `agent_team.*`, `push.*`, `terminal.opened`, `terminal.closed`, `variable.*`, `network.updated`,
 `aws.*`, `credential.*`, `settings.updated`, `org.updated`, `budget.set`, `budget.cleared`,
 `audit.exported`. Details never contain secrets: keys that look like passwords, tokens, keys or
 credentials are dropped before writing.
@@ -411,6 +428,56 @@ returns `agentInstructions`. The audit event records only their length (`agentIn
 |--------|------|-----------|----------|-------|
 | GET | `/applications/:id/agent/sessions` | `application.update` (app and org admins) | `{ sessions: [{ id, title, model, authMode, costUsd, inputTokens, outputTokens, createdAt, updatedAt, userId, userName, userEmail, workspaceId, branch, workspaceState, environmentName, environmentKind, running }] }` (≤200, recently updated first; metadata only) | |
 | GET | `/agent/sessions/:id/transcript` | the conversation's owner (still holding `environment.use`), or `application.update` on its application | `{ session: { id, title, model, userId, userName, workspaceId, branch, applicationId, environmentId, environmentName, costUsd, inputTokens, outputTokens, createdAt, updatedAt }, events: [{ id, kind, data, createdAt }] (≤5,000), truncated }`; `404` for anyone else | `agent.transcript.viewed` when someone other than the owner reads it |
+
+### Agent team (`src/agents/team-routes.ts`, migration 016)
+
+Teammates the main conversation (the lead) can delegate to. They run as Claude Code sub-agents in the
+same container and checkout, on the API key and limits of the person who started the run. Changes apply
+from the next run.
+
+| Method | Path | Permission | Body | Response | Errors / audit |
+|--------|------|-----------|------|----------|----------------|
+| GET | `/applications/:id/agents` | `application.view` | | `{ agents: [{ id, name, title, description, prompt, model, access, enabled, position, updatedAt }], canEdit }`, in team order | |
+| POST | `/applications/:id/agents` | `application.update` | `{ name, title (1-60), description (1-500: when the lead should use it), prompt (1-10,000), access: 'read'\|'run'\|'edit', model? (null = the lead's), enabled? (default true) }` | `201` agent | `400`, `409` name taken or 12 agents already. `agent_team.created` |
+| PATCH | `/applications/:id/agents/:agentId` | `application.update` | any of the above, `position?` (0-1000) | agent | `400`, `404`, `409`. `agent_team.updated` with the changed fields; nothing is recorded when nothing changed |
+| DELETE | `/applications/:id/agents/:agentId` | `application.update` | | `{ ok: true }` | `404`. `agent_team.deleted` |
+| POST | `/applications/:id/agents/standard` | `application.update` | | as GET. Adds `developer`, `qa`, `reviewer` and `security`; names already taken are left alone | `409` more than 12. `agent_team.standard_added` |
+
+`name` is `^[a-z][a-z0-9-]{1,31}$`, unique in the application, and not one Claude Code uses itself: `lead`,
+`general-purpose`, `explore`, `plan`, `claude`, `statusline-setup`, `fork`. The audit log records the length
+of a prompt, never its text. `agent.run.*` audit events list the names in `team`.
+
+| `access` | Tools | |
+|----------|-------|-|
+| `read` | Read, Grep, Glob | |
+| `run` | plus Bash | Told not to change files, but **not prevented**: a shell command can write to the checkout |
+| `edit` | plus Edit, MultiEdit, Write, NotebookEdit | |
+
+Any other tool is refused, and what remains goes through the same tool policy and approvals as the lead's
+calls. In plan mode every teammate is `read`. The lead waits for the reports of the teammates it started;
+because of that, Claude Code's background commands are off while an application has a team.
+
+### Phone notifications (`src/notifications/`, migration 017)
+
+A push is sent to the devices of the person who **started** the run when an approval waits for them, and
+when a run that took more than 60 seconds ends (not when someone stopped it). Pushes have no content: the
+browser's push service (Google, Mozilla, Apple or Microsoft) learns that this server woke that browser and
+the server's address, and nothing about the project. The service worker then asks `GET /me/notifications`.
+
+| Method | Path | Body | Response | Errors / audit |
+|--------|------|------|----------|----------------|
+| GET | `/me/push` | | `{ publicKey (VAPID, for `applicationServerKey`), devices: [{ id, label, createdAt }] }`: your own devices, without their addresses | |
+| POST | `/me/push` | `{ endpoint, label (1-80) }` | `201 { id }`. The same endpoint again gives the same id and updates the label. If someone else used that browser before, it becomes yours | `400` not a supported push service, `409` more than 10 devices. `push.device_added` |
+| DELETE | `/me/push/:id` | | `{ ok: true }` | `404` not yours. `push.device_removed` (also recorded, without an actor, when the push service reports that the device is gone) |
+| GET | `/me/notifications` | | `{ items: [{ id, kind: 'approval'\|'finished'\|'failed', title, body, url, at }] }`: at most 10 from the last hour, newest first | |
+
+`endpoint` must be `https` on the default port at `fcm.googleapis.com`, `updates.push.services.mozilla.com`,
+`*.push.apple.com` or `*.notify.windows.com`. Redirects are not followed, a request ends after 10 seconds and
+is not repeated, and a failure never affects the run. `items` is computed from the conversations' events on
+each request: approvals that still wait and your long runs, in workspaces you can still open. `url` is
+`/workspaces/<id>?session=<conversation>`, plus `&approval=<approvalId>` for an approval. The signing key is
+generated on first use and stored encrypted with the vault key; with a different vault key it cannot be
+read, and pushes stop until the `push_signing_key` row is deleted and every device is added again.
 
 ### AWS session policies (`src/aws/routes.ts`, migration 011)
 

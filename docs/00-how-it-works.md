@@ -1,4 +1,4 @@
-# How Sandcrew works
+# How Crewharbor works
 
 Start here if you are new to this project. This page explains what the application is for, the words it
 uses, and what happens at each step, with a diagram for each flow. Nothing here assumes you have read the
@@ -26,7 +26,7 @@ GitHub, and some have servers on AWS. This platform is the one place where the a
 that work, from a browser on a laptop or a phone.
 
 A developer signs in, picks a client's application, and opens a **workspace**: a private copy of the
-code on a branch, running in its own sealed container. In the workspace they have a code editor, a
+code on a branch, running in its own isolated container. In the workspace they have a code editor, a
 terminal, and **Claude Code**, an AI assistant that can read the code, make changes and run commands.
 The developer describes what they want, Claude proposes a plan, the developer approves it, Claude makes
 the change, and the developer reviews it, commits it, and opens a pull request on GitHub.
@@ -53,7 +53,7 @@ Clients never sign in. Only the agency's developers (2 to 3 people today) use it
 flowchart LR
     Dev["Developer<br/>(laptop or phone browser)"]
 
-    subgraph Platform["Sandcrew (your server)"]
+    subgraph Platform["Crewharbor (your server)"]
         Web["Web app<br/>editor, chat, terminal"]
         API["API server<br/>checks every request"]
         DB[("Postgres<br/>users, apps, history,<br/>audit log")]
@@ -173,7 +173,7 @@ flowchart TD
 
     subgraph EachDev["Every developer, once"]
         D1["First sign-in, change password"] --> D2["Turn on two-step login<br/>(authenticator app, keep recovery codes)"]
-        D2 --> D3["Save own Claude credential<br/>API key or subscription token"]
+        D2 --> D3["Save own Anthropic API key"]
         D3 --> D4["Save own GitHub token"]
         D4 --> D5["Pick a default model"]
     end
@@ -182,12 +182,9 @@ flowchart TD
     A5 --> D1
 ```
 
-**Claude credential: two choices, per developer.**
-
-| Choice | Where it comes from | Billing |
-|--------|---------------------|---------|
-| **API key** | platform.claude.com | Pay per use |
-| **Subscription token** | Run `claude setup-token` on your own machine and paste the token | Your Claude plan |
+**Claude credential:** each developer saves their own Anthropic API key, created at platform.claude.com and billed
+per use. Claude plan logins (Pro, Max and so on) are not accepted, because Anthropic does not allow other
+applications to collect or store them.
 
 The list of models comes live from Claude, so a newly released model shows up without code changes.
 "Opus", "Sonnet" and "Haiku" always point at the newest version. Credentials are never shared between
@@ -279,7 +276,7 @@ is refused after 15 minutes. **Stop** ends a run at any time.
 
 **What Claude can and cannot do:**
 
-| Allowed freely | Needs your approval | Always blocked |
+| Allowed freely | Needs your approval | Refused |
 |----------------|---------------------|----------------|
 | Read and search the code | Delete files or folders | `git push`, `git config`, changing hooks |
 | Edit files inside the repository | Cloud CLIs (`aws`, `gcloud`, ...), `docker` | Reading credential files or printing environment secrets |
@@ -287,6 +284,44 @@ is refused after 15 minutes. **Stop** ends a run at any time.
 | Read git history and diffs | Reading data from AWS (e.g. S3 objects) | Running anything in production without explicit access |
 
 Pushing to GitHub is something only **you** do, from the Changes tab, with your own token.
+
+The refusals are pattern-based. They stop mistakes and the common ways to do these things, not every possible
+way. What limits the damage of anything that gets past them is the container and the network rules.
+
+### The agent team
+
+An application can have a **team**. The conversation you type in is the **lead**. It hands work to teammates and
+puts the result together:
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant Lead
+    participant Dev as Developer
+    participant QA
+    participant Rev as Reviewer
+
+    You->>Lead: Describe the change
+    Lead->>Dev: Implement it, with tests
+    Dev-->>Lead: Done, here is what changed
+    par At the same time
+        Lead->>QA: Run the tests, try to break it
+        Lead->>Rev: Read the diff
+    end
+    QA-->>Lead: Failed: this edge case
+    Rev-->>Lead: Two remarks
+    Lead->>Dev: Fix these
+    Dev-->>Lead: Fixed
+    Lead->>QA: Check again
+    QA-->>Lead: Passed
+    Lead-->>You: Summary, ready to review
+```
+
+App admins set up the team on the application page: add the standard one (developer, QA, reviewer, security) and
+change it, or write your own agents. Each has instructions, a model and an access level: *read only*, *read and run
+commands*, or *edit files and run commands*. Everyone on the team works in the same container and under the same rules
+as the lead, and approvals always come to you. A team uses more tokens than one agent; the run's cost limit covers
+all of them together.
 
 ---
 
@@ -307,7 +342,8 @@ flowchart LR
 - **Push, pull and fetch** use your own GitHub token, passed to git for that one command and never
   written to disk. They wait until Claude is idle, so Claude never runs while your token is in use.
 - Before any command that carries your token, the workspace's git settings are checked against an
-  allowlist, so a changed setting cannot trick git into running a program or sending the token elsewhere.
+  allowlist, so a changed setting does not make git run a program or send the token elsewhere. Git on the
+  server never looks inside nested repositories, whose settings code in the container can change.
 - Pushing straight to the default branch is refused. Work goes through a pull request.
 
 ---
@@ -333,7 +369,7 @@ flowchart TB
 | Item | Stored | Who can see it |
 |------|--------|----------------|
 | Your password | Hashed (cannot be reversed) | Nobody |
-| Claude key / subscription token | Encrypted in the vault | Only Claude runs you start, in your workspace |
+| Anthropic API key | Encrypted in the vault | Claude runs you start, and any code running beside them in that workspace, including code left by people you share it with |
 | GitHub token | Encrypted in the vault | Only git commands you trigger (push, pull, fetch, pull requests) |
 | Environment secrets | Encrypted in the vault | Claude runs and terminals in that environment |
 | AWS access | Never stored: a temporary credential per run or terminal | That run or terminal, until it expires |
@@ -402,7 +438,7 @@ flowchart LR
 | Folder | Contains |
 |--------|----------|
 | `apps/web` | The browser app: pages, the workspace screen, editor (Monaco) and terminal (xterm.js) |
-| `apps/api` | The server: every rule lives here. `test/` holds 333 automated tests |
+| `apps/api` | The server: every rule lives here. `test/` holds the automated tests |
 | `apps/runtime` | The workspace container image, the egress proxy and the terminal bridge |
 | `e2e/` | Playwright browser tests (desktop and phone) |
 | `docs/` | This guide, architecture, client onboarding, deployment, API reference, developer onboarding |
@@ -419,7 +455,7 @@ flowchart LR
 | **Plan mode / Execute mode** | Plan: Claude only reads and writes a plan. Execute: Claude edits and runs commands, within the tool policy. |
 | **Tool policy** | The rules that decide, for every action Claude wants to take, whether it is allowed, needs approval, or is blocked. |
 | **Approval** | A question shown in the chat when Claude wants to do something risky. You allow or deny it. |
-| **Container** | A sealed box (Docker) that runs one workspace, so it cannot see other workspaces or the server. |
+| **Container** | An isolated box (Docker) that runs one workspace, so it cannot see other workspaces or the server. |
 | **Egress proxy** | The gatekeeper for the container's internet traffic: only allowed websites get through. |
 | **Vault** | The part that encrypts saved keys, tokens and secrets. |
 | **Protected environment** | Usually production. Working in it needs a grant on that exact environment from an org admin. |
