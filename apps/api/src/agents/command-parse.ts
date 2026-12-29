@@ -135,6 +135,8 @@ function scan(input: string, ps: boolean): Scan {
   let curExpands = false;
   let curGlob = false;
   let curBrace = false;
+  /** Written with a quote or an escape. */
+  let curQuoted = false;
   let inWord = false;
   /** `copy` is `>&`: the word after it can be another descriptor, which is not a file. */
   let pendingRedirect: 'out' | 'copy' | 'in' | 'herestring' | null = null;
@@ -150,7 +152,7 @@ function scan(input: string, ps: boolean): Scan {
       words.push(w);
     }
     cur = '';
-    curDynamic = curExpands = curGlob = curBrace = false;
+    curDynamic = curExpands = curGlob = curBrace = curQuoted = false;
     inWord = false;
   };
   const endSegment = () => {
@@ -185,7 +187,7 @@ function scan(input: string, ps: boolean): Scan {
       }
       if (next !== undefined) {
         cur += next;
-        inWord = true;
+        inWord = curQuoted = true;
         i++;
       }
       continue;
@@ -199,12 +201,12 @@ function scan(input: string, ps: boolean): Scan {
         break;
       }
       cur += s.slice(i + 1, end);
-      inWord = true;
+      inWord = curQuoted = true;
       i = end;
       continue;
     }
     if (c === '"') {
-      inWord = true;
+      inWord = curQuoted = true;
       let j = i + 1;
       for (; j < s.length && s[j] !== '"'; j++) {
         const d = s[j]!;
@@ -306,9 +308,12 @@ function scan(input: string, ps: boolean): Scan {
       continue;
     }
     if (c === '>' || c === '<') {
-      // "2>" / "1>>": the digits are a descriptor, not a word.
-      if (inWord && /^\d+$/.test(cur) && !curDynamic) {
+      // "2>" / "1>>": the digits are a descriptor, not a word. `{name}>` is one too, and how long a
+      // number may be depends on the shell, so there the reader gives up.
+      if (inWord && !curQuoted && !curDynamic && /^(\d+|\{\w+\})$/.test(cur)) {
+        if (!/^\d{1,3}$/.test(cur)) out.broken = true;
         cur = '';
+        curBrace = false;
         inWord = false;
       } else {
         endWord();
@@ -407,6 +412,8 @@ interface WrapperOptions {
   attached?: string;
   longFlags?: string[];
   longValues?: string[];
+  /** Takes a plain number as an option (`nice -10`), which cannot be combined with others. */
+  number?: boolean;
 }
 /**
  * Wrappers that run exactly the named program, unchanged (xargs too, but it adds arguments), with
@@ -416,7 +423,7 @@ interface WrapperOptions {
 const TRANSPARENT: Record<string, WrapperOptions> = {
   command: { flags: 'pvV' },
   builtin: { flags: '' },
-  nice: { flags: '0123456789', values: 'n', longValues: ['adjustment'] },
+  nice: { flags: '', values: 'n', longValues: ['adjustment'], number: true },
   timeout: { flags: 'vfp', values: 'sk', longFlags: ['verbose', 'foreground', 'preserve-status'], longValues: ['signal', 'kill-after'] },
   xargs: {
     flags: '0rtpxo',
@@ -436,6 +443,7 @@ function readOption(spec: WrapperOptions, option: string, next = ''): { length: 
     if (spec.longValues?.includes(name)) return value === undefined ? { length: 2, name, value: next } : { length: 1, name, value };
     return undefined;
   }
+  if (spec.number && /^-\d+$/.test(option)) return { length: 1, name: 'number' };
   for (let k = 1; k < option.length; k++) {
     const letter = option[k]!;
     const rest = option.slice(k + 1);
@@ -446,22 +454,53 @@ function readOption(spec: WrapperOptions, option: string, next = ''): { length: 
   return { length: 1, name: option.slice(1) };
 }
 
+/** git's options before the subcommand that take a separate value (`git -C dir status`). */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix']);
+
 /**
- * Programs where a word of their arguments decides what they do. Fed by xargs, that word can come
- * from its input. Git is not here: there the subcommand alone tells, see `fedUnclear`.
+ * What a git command line really runs: the subcommand and its arguments, without the global
+ * options in front. Undefined when the program is not git or there is no subcommand.
+ * `unclear`: the shell still expands a word up to and including the subcommand (`$X`, `{.,push}`,
+ * `pus?`), so git may run something else than what is written here.
  */
-const FED_SUBCOMMANDS = new Set([
-  'aws', 'az', 'gcloud', 'kubectl', 'helm', 'docker', 'podman', 'terraform', 'tofu', 'terragrunt', 'pulumi', 'cdk', 'cdktf', 'sam', 'serverless', 'sls', 'eb',
-  'vercel', 'netlify', 'firebase', 'fly', 'flyctl', 'copilot', 'heroku', 'gh', 'npm', 'pnpm', 'yarn', 'bun', 'make', 'rails', 'rake', 'dotnet',
-  'prisma', 'knex', 'sequelize', 'sequelize-cli', 'typeorm', 'drizzle-kit', 'django-admin', 'manage.py',
+export function gitCommand(argv: string[]): { sub: string; args: string[]; aliases: boolean; unclear: boolean } | undefined {
+  const [prog = ''] = argv;
+  // git-push and friends: the same programs, called directly.
+  if (prog.startsWith('git-')) return { sub: prog.slice(4), args: argv.slice(1), aliases: false, unclear: false };
+  if (prog !== 'git') return undefined;
+  let aliases = false;
+  let i = 1;
+  while (i < argv.length && argv[i]!.startsWith('-')) {
+    const takesValue = GIT_VALUE_OPTS.has(argv[i]!);
+    // `-c alias.x=push x` gives a subcommand another name. Also attached: -calias.x=..., --config-env=alias.x=...
+    const value = takesValue ? argv[i + 1] ?? '' : argv[i]!.replace(/^(-c|--config-env=)/, '');
+    if (/^alias\./i.test(value)) aliases = true;
+    i += takesValue ? 2 : 1;
+  }
+  const sub = argv[i];
+  if (sub === undefined) return undefined;
+  const unclear = !/^[a-z][a-z0-9-]*$/i.test(sub) || argv.slice(1, i).some((a) => /[$`{*?[]/.test(a));
+  return { sub, args: argv.slice(i + 1), aliases, unclear };
+}
+
+/**
+ * Programs that do the same whatever file names xargs gives them. With any other, a word that xargs
+ * reads could be the one that decides what happens (`xargs npm`, `xargs python manage.py`).
+ */
+const FED_WITH_FILES = new Set([
+  'ls', 'cat', 'head', 'tail', 'wc', 'echo', 'printf', 'stat', 'file', 'du', 'diff', 'cmp', 'cut', 'basename', 'dirname', 'realpath', 'readlink', 'nl', 'sort',
+  'uniq', 'md5sum', 'sha1sum', 'sha256sum', 'grep', 'egrep', 'fgrep', 'rg', 'jq', 'sed', 'tr', 'test', 'true', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'chmod', 'gzip', 'gunzip',
+  'eslint', 'prettier', 'stylelint', 'biome', 'tsc', 'jest', 'vitest', 'mocha', 'black', 'ruff', 'isort', 'flake8', 'pylint', 'mypy', 'pytest', 'gofmt', 'goimports',
+  'rustfmt', 'rubocop', 'shellcheck', 'clang-format',
 ]);
 
 /** Whether what xargs reads can decide what the program does. `replaced` is the text it fills in (`{}`), if any. */
 function fedUnclear(name: string, args: string[], replaced: string | undefined): boolean {
-  if (FED_SUBCOMMANDS.has(name)) return true;
-  if (name !== 'git' && !SHELLS.has(name)) return false;
-  const first = args.find((a) => !a.startsWith('-'));
-  return first === undefined || first === 'lfs' || first === 'subtree' || (!!replaced && args.slice(0, args.indexOf(first) + 1).some((a) => a.includes(replaced)));
+  if (name !== 'git') return !FED_WITH_FILES.has(name);
+  const git = gitCommand([name, ...args]);
+  if (!git || git.unclear || git.sub === 'lfs' || git.sub === 'subtree') return true;
+  const upToSub = args.slice(0, args.length - git.args.length);
+  return !!replaced && upToSub.some((a) => a.includes(replaced));
 }
 
 const SYSTEM_PATH = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$/;
@@ -541,8 +580,8 @@ function resolve(input: Word[]): Resolved | null {
         if (opt === '-o' || opt === '+o' || opt === '--rcfile' || opt === '--init-file') j++;
         j++;
       }
-      const args = words.slice(i + 1).map((x) => x.text);
-      return { argv: [name, ...args], envPrefix, dynamic: dynamic || (fed && fedUnclear(name, args, replaced)) };
+      // Fed by xargs, a shell can be handed a script or `-c` and a command.
+      return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic: dynamic || fed };
     }
     if (name === 'coproc') return { argv: [name], envPrefix, dynamic: true };
     if (WRAPPERS.has(name)) {

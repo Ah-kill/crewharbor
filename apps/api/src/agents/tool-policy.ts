@@ -1,5 +1,7 @@
 import path from 'node:path';
-import { analyzeCommand, flatten, type ParsedCommand } from './command-parse.js';
+import { analyzeCommand, flatten, gitCommand, type ParsedCommand } from './command-parse.js';
+
+export { gitCommand };
 
 /**
  * Decides what Claude may do in a workspace, independently of what the model or the
@@ -36,35 +38,6 @@ function dumpsEnvironment(argv: string[]): boolean {
   // `env` with no program to run (only options and NAME=value) prints everything.
   if (prog === 'env') return !args.some((a) => !a.startsWith('-') && !a.includes('='));
   return false;
-}
-
-/** git's options before the subcommand that take a separate value (`git -C dir status`). */
-const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix']);
-
-/**
- * What a git command line really runs: the subcommand and its arguments, without the global
- * options in front. Undefined when the program is not git or there is no subcommand.
- * `unclear`: the shell still expands a word up to and including the subcommand (`$X`, `{.,push}`,
- * `pus?`), so git may run something else than what is written here.
- */
-export function gitCommand(argv: string[]): { sub: string; args: string[]; aliases: boolean; unclear: boolean } | undefined {
-  const [prog = ''] = argv;
-  // git-push and friends: the same programs, called directly.
-  if (prog.startsWith('git-')) return { sub: prog.slice(4), args: argv.slice(1), aliases: false, unclear: false };
-  if (prog !== 'git') return undefined;
-  let aliases = false;
-  let i = 1;
-  while (i < argv.length && argv[i]!.startsWith('-')) {
-    const takesValue = GIT_VALUE_OPTS.has(argv[i]!);
-    // `-c alias.x=push x` gives a subcommand another name. Also attached: -calias.x=..., --config-env=alias.x=...
-    const value = takesValue ? argv[i + 1] ?? '' : argv[i]!.replace(/^(-c|--config-env=)/, '');
-    if (/^alias\./i.test(value)) aliases = true;
-    i += takesValue ? 2 : 1;
-  }
-  const sub = argv[i];
-  if (sub === undefined) return undefined;
-  const unclear = !/^[a-z][a-z0-9-]*$/i.test(sub) || argv.slice(1, i).some((a) => /[$`{*?[]/.test(a));
-  return { sub, args: argv.slice(i + 1), aliases, unclear };
 }
 
 /** Git subcommands that are the platform's business, wherever they appear on the command line. */
@@ -343,8 +316,8 @@ function readOnlyProgram(c: ParsedCommand): boolean {
     case 'date':
       return !args.some((a) => /^-[a-zA-Z]*s/.test(a) || isLong(a, 'set'));
     case 'uniq':
-      // uniq INPUT OUTPUT writes the second file.
-      return !c.globArgs && args.filter((a) => a === '-' || !a.startsWith('-')).length <= 1;
+      // uniq INPUT OUTPUT writes the second file. After `--` a file name can start with a dash.
+      return !c.globArgs && !args.includes('--') && args.filter((a) => a === '-' || !a.startsWith('-')).length <= 1;
     case 'sed':
       // Only printing lines by number (`sed -n '10,40p' file`): sed scripts can also write files and run programs.
       return args[0] === '-n' && /^\d+(,(\d+|\$))?p$/.test(args[1] ?? '') && args.slice(2).every((a) => !a.startsWith('-'));
