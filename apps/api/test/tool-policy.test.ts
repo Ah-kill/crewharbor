@@ -486,6 +486,15 @@ describe('planning runs and files of Claude Code itself', () => {
     for (const command of ['sort { rm x }', 'ls | cat -Path { rm x }', 'ls']) expect(planning(command, 'PowerShell'), command).toBe('ask');
   });
 
+  it('reads long and nested commands quickly', () => {
+    for (const command of ['find . -exec '.repeat(400) + 'ls', 'find . -exec ls \\; '.repeat(400), 'xargs '.repeat(4000) + 'ls', '"$A" '.repeat(20_000), '{'.repeat(20_000), "$'".repeat(5000)]) {
+      const start = performance.now();
+      decideTool(repo, 'Bash', { command }, undefined, { planning: true });
+      expect(performance.now() - start, command.slice(0, 30)).toBeLessThan(1000);
+    }
+    expect(decideTool(repo, 'Bash', { command: 'find . -exec '.repeat(20) + 'ls' }).action).toBe('ask');
+  });
+
   it('finds the program behind wrapper options in every mode', () => {
     for (const command of [
       'echo x | xargs -i psql echo {}', 'ls | xargs -0I x psql x', 'watch -d psql ls', 'env - psql -c x', 'strace -o ls psql', "echo $'\\'' ; psql -c x #'",
@@ -497,10 +506,14 @@ describe('planning runs and files of Claude Code itself', () => {
       'cat a | xargs -I ls ls', 'cat a | xargs --process-slot-var=PATH ls',
       'cat a | xargs git -C .', 'cat a | xargs -I X git -C . X', 'cat a | xargs git -c core.pager=cat', 'cat a | xargs git --git-dir .git', 'cat a | xargs git --no-pager',
       'cat a | xargs python manage.py', 'cat a | xargs python3 ./manage.py', 'cat a | xargs php artisan', 'cat a | xargs some-unknown-tool', 'cat a | xargs -I X xargs -I Y git X', 'cat a | xargs -I ls xargs -I Y ls Y', 'cat a | xargs xargs cat',
-      'cat a | xargs rm', 'cat a | xargs -I {} rm {}', 'cat a | xargs git reset', 'cat a | xargs git checkout', 'cat a | xargs git branch', 'cat a | xargs git -C . clean', 'cat a | xargs bash -o pipefail',
+      'cat a | xargs rm', 'cat a | xargs -I {} rm {}', 'cat a | xargs git reset', 'cat a | xargs git checkout', 'cat a | xargs git branch', 'cat a | xargs git -C . clean',
+      'cat a | xargs -I -- rm -- src', 'cat a | xargs -I-- rm -- src', 'cat a | xargs --replace=-- rm -- src', 'cat a | xargs -I - rm -- src',
+      // find -exec runs a command of its own, with everything that applies to one.
+      'find . -name x -exec xargs -a {} rm \\;', 'find . -name x -exec xargs -a {} git reset \\;', 'find . -exec $TOOL {} \\;', "find . -exec sh -c 'knex migrate:latest' \\;",
+      "find . -exec sh -c '$TOOL' \\;", 'find . -execdir timeout $T knex {} +', 'cat a | xargs bash -o pipefail',
     ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
     for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build',
-      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
+      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', "find . -name '*.ts' -exec grep -l x {} +", "find . -name '*.ts' -exec sh -c 'wc -l \"$1\"' _ {} \\;", 'find src -name x.ts -exec npx prettier --check {} \\;', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
       'for f in *.ts; do wc -l "$f"; done', 'echo "pid $$"', 'constructor x']) {
       expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
     }

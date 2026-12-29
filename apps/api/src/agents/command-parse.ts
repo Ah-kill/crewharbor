@@ -499,8 +499,11 @@ const FED_GIT = new Set(['add', 'diff', 'log', 'show', 'blame', 'ls-files', 'sta
 
 /** Whether what xargs reads can decide what the program does. `replaced` is the text it fills in (`{}`), if any. */
 function fedUnclear(name: string, args: string[], replaced: string | undefined): boolean {
-  // After `--` only file names can follow, so not -rf.
-  if (name === 'rm') return args.find((a) => a === '--' || (!!replaced && a.includes(replaced))) !== '--';
+  // After `--` only file names can follow, so not -rf. It must not be what xargs fills in itself.
+  if (name === 'rm') {
+    const end = args.indexOf('--');
+    return end < 0 || (!!replaced && args.slice(0, end + 1).some((a) => a.includes(replaced)));
+  }
   if (name !== 'git') return !FED_WITH_FILES.has(name);
   const git = gitCommand([name, ...args]);
   if (!git || git.unclear || !FED_GIT.has(git.sub)) return true;
@@ -540,6 +543,8 @@ interface Resolved {
   unknownArgs?: boolean;
   globArgs?: boolean;
   indirect?: boolean;
+  /** The words behind argv[1] and on. */
+  args?: Word[];
   /** A shell string to read recursively (bash -c '...', eval '...'). */
   inner?: string;
 }
@@ -671,6 +676,7 @@ function resolve(input: Word[]): Resolved | null {
       unknownArgs: fed || args.some((x) => x.dynamic || x.expands),
       globArgs: args.some((x) => x.glob),
       indirect,
+      args,
     };
   }
   return words.length > i ? { argv: [programName(words[i]!.text)], envPrefix, dynamic: true } : null;
@@ -719,25 +725,31 @@ export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth
   };
 
   for (const body of s.inner) merge(analyzeCommand(body, opts, depth + 1));
-  for (const seg of s.segments) {
-    const r = resolve(seg.words);
+  const read = (words: Word[], level: number) => {
+    if (level > MAX_DEPTH) {
+      result.dynamic = true;
+      return;
+    }
+    const r = resolve(words);
     if (!r) {
-      result.assigns ||= seg.words.some((w) => ASSIGNMENT.test(w.text));
-      continue;
+      result.assigns ||= words.some((w) => ASSIGNMENT.test(w.text));
+      return;
     }
     add(r);
     if (r.dynamic) result.dynamic = true;
     if (r.inner !== undefined) merge(analyzeCommand(r.inner, opts, depth + 1));
     // find -exec CMD {} ; runs CMD for each file.
-    if (r.argv[0] === 'find') {
-      r.argv.forEach((a, k) => {
-        if (!/^-(exec|execdir|ok|okdir)$/.test(a)) return;
-        const end = r.argv.findIndex((b, n) => n > k && (b === ';' || b === '+'));
-        const sub = resolve(r.argv.slice(k + 1, end < 0 ? undefined : end).map((text) => ({ text, dynamic: false })));
-        if (sub) add(sub);
-      });
+    if (r.argv[0] === 'find' && r.args) {
+      const args = r.args;
+      for (let k = 0; k < args.length; k++) {
+        if (!/^-(exec|execdir|ok|okdir)$/.test(args[k]!.text)) continue;
+        const from = k + 1;
+        while (k + 1 < args.length && !/^[;+]$/.test(args[k + 1]!.text)) k++;
+        read(args.slice(from, k + 1), level + 1);
+      }
     }
-  }
+  };
+  for (const seg of s.segments) read(seg.words, depth);
   return result;
 }
 
