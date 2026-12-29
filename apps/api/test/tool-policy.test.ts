@@ -472,6 +472,7 @@ describe('planning runs and files of Claude Code itself', () => {
       // A number is only a descriptor in front of > when it is written plainly; {name}> takes the word away.
       'timeout "5">/dev/null touch cat', "timeout '5'>/dev/null touch cat", 'timeout \\5>/dev/null touch cat', 'timeout 5""</dev/null touch cat',
       'timeout 99999999999999999999>/dev/null touch cat', 'ls | xargs -I {x}>/dev/null cat touch', 'cat a.ts {x}</dev/null',
+      'timeout 10>/dev/null touch cat', 'echo hi >10>/dev/null',
       // Options that name a config file with further options, or write files.
       'grep ---evil.cfg x src', 'grep --unknown-option x src', 'grep -Q x', 'tree -R -H . -L 1',
     ]) expect(planning(command), command).toBe('ask');
@@ -495,10 +496,11 @@ describe('planning runs and files of Claude Code itself', () => {
       'cat a | xargs --replace=plan terraform plan', "cat a | xargs -I {} sh -c '{}'", 'cat a | xargs sh -c', 'cat a | xargs bash', 'cat a | xargs nice', 'cat a | xargs npx',
       'cat a | xargs -I ls ls', 'cat a | xargs --process-slot-var=PATH ls',
       'cat a | xargs git -C .', 'cat a | xargs -I X git -C . X', 'cat a | xargs git -c core.pager=cat', 'cat a | xargs git --git-dir .git', 'cat a | xargs git --no-pager',
-      'cat a | xargs python manage.py', 'cat a | xargs python3 ./manage.py', 'cat a | xargs php artisan', 'cat a | xargs some-unknown-tool', 'cat a | xargs bash -o pipefail',
+      'cat a | xargs python manage.py', 'cat a | xargs python3 ./manage.py', 'cat a | xargs php artisan', 'cat a | xargs some-unknown-tool', 'cat a | xargs -I X xargs -I Y git X', 'cat a | xargs -I ls xargs -I Y ls Y', 'cat a | xargs xargs cat',
+      'cat a | xargs rm', 'cat a | xargs -I {} rm {}', 'cat a | xargs git reset', 'cat a | xargs git checkout', 'cat a | xargs git branch', 'cat a | xargs git -C . clean', 'cat a | xargs bash -o pipefail',
     ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
     for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build',
-      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
+      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
       'for f in *.ts; do wc -l "$f"; done', 'echo "pid $$"', 'constructor x']) {
       expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
     }

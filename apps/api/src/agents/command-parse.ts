@@ -308,10 +308,10 @@ function scan(input: string, ps: boolean): Scan {
       continue;
     }
     if (c === '>' || c === '<') {
-      // "2>" / "1>>": the digits are a descriptor, not a word. `{name}>` is one too, and how long a
-      // number may be depends on the shell, so there the reader gives up.
+      // "2>" / "1>>": the digit is a descriptor, not a word. `{name}>` is one too. Whether `10>` is
+      // depends on the shell (yes in bash, no in zsh), so there the reader gives up.
       if (inWord && !curQuoted && !curDynamic && /^(\d+|\{\w+\})$/.test(cur)) {
-        if (!/^\d{1,3}$/.test(cur)) out.broken = true;
+        if (!/^\d$/.test(cur)) out.broken = true;
         cur = '';
         curBrace = false;
         inWord = false;
@@ -489,16 +489,21 @@ export function gitCommand(argv: string[]): { sub: string; args: string[]; alias
  */
 const FED_WITH_FILES = new Set([
   'ls', 'cat', 'head', 'tail', 'wc', 'echo', 'printf', 'stat', 'file', 'du', 'diff', 'cmp', 'cut', 'basename', 'dirname', 'realpath', 'readlink', 'nl', 'sort',
-  'uniq', 'md5sum', 'sha1sum', 'sha256sum', 'grep', 'egrep', 'fgrep', 'rg', 'jq', 'sed', 'tr', 'test', 'true', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'chmod', 'gzip', 'gunzip',
+  'uniq', 'md5sum', 'sha1sum', 'sha256sum', 'grep', 'egrep', 'fgrep', 'rg', 'jq', 'sed', 'tr', 'test', 'true', 'mkdir', 'touch', 'cp', 'mv', 'chmod', 'gzip', 'gunzip',
   'eslint', 'prettier', 'stylelint', 'biome', 'tsc', 'jest', 'vitest', 'mocha', 'black', 'ruff', 'isort', 'flake8', 'pylint', 'mypy', 'pytest', 'gofmt', 'goimports',
   'rustfmt', 'rubocop', 'shellcheck', 'clang-format',
 ]);
 
+/** The same for git: other subcommands can discard or rewrite work, depending on an option xargs could read. */
+const FED_GIT = new Set(['add', 'diff', 'log', 'show', 'blame', 'ls-files', 'status', 'check-ignore', 'cat-file', 'rev-parse']);
+
 /** Whether what xargs reads can decide what the program does. `replaced` is the text it fills in (`{}`), if any. */
 function fedUnclear(name: string, args: string[], replaced: string | undefined): boolean {
+  // After `--` only file names can follow, so not -rf.
+  if (name === 'rm') return args.find((a) => a === '--' || (!!replaced && a.includes(replaced))) !== '--';
   if (name !== 'git') return !FED_WITH_FILES.has(name);
   const git = gitCommand([name, ...args]);
-  if (!git || git.unclear || git.sub === 'lfs' || git.sub === 'subtree') return true;
+  if (!git || git.unclear || !FED_GIT.has(git.sub)) return true;
   const upToSub = args.slice(0, args.length - git.args.length);
   return !!replaced && upToSub.some((a) => a.includes(replaced));
 }
@@ -586,6 +591,8 @@ function resolve(input: Word[]): Resolved | null {
     if (name === 'coproc') return { argv: [name], envPrefix, dynamic: true };
     if (WRAPPERS.has(name)) {
       const fedHere = fed;
+      // Two in a row fill in two different texts; nobody needs that, so it is not followed.
+      if (name === 'xargs' && fed) dynamic = true;
       if (name === 'xargs') fed = true;
       const spec = Object.hasOwn(TRANSPARENT, name) ? TRANSPARENT[name] : undefined;
       if (!spec) indirect = true;

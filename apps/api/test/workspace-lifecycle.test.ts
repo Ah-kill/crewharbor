@@ -131,7 +131,8 @@ describe('workspace setup and deletion', () => {
     await waitFor(() => (gate.calls.filter((c) => c === `remove:${id}`).length === 2 ? true : undefined));
     expect(gate.calls).toEqual(['ensure', `remove:${id}`, 'ensured', `remove:${id}`]);
     expect(await stateOf(id)).toEqual({ state: 'deleted', error: null });
-    expect(existsSync(workspacePaths(workspacesDir, id).root)).toBe(false);
+    // The folder goes after the container.
+    await waitFor(() => (existsSync(workspacePaths(workspacesDir, id).root) ? undefined : true));
     expect((await dev.get(`/api/workspaces/${id}`)).statusCode).toBe(404);
   });
 
