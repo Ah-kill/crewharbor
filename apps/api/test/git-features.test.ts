@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AgentDriver, AgentEvent, AgentRunInput } from '../src/agents/driver.js';
-import { runGit } from '../src/git/git.js';
+import { runGit, signInProblem } from '../src/git/git.js';
 import { Client, PASSWORD, seedOrg, setup, type TestEnv } from './helpers.js';
 
 /**
@@ -574,6 +574,21 @@ describe('branch names with dots and a detached HEAD', () => {
 });
 
 describe('git errors are explained', () => {
+  it('says what to do when GitHub wants a token, instead of git\'s own words', () => {
+    // Git's wording is the same for no token and for one that GitHub no longer accepts.
+    const prompt = "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+    expect(signInProblem(prompt, false)).toMatch(/^GitHub asks for a sign-in.*Add a GitHub token in Settings/);
+    expect(signInProblem(prompt, true)).toMatch(/did not accept your token.*Settings/);
+    expect(signInProblem("remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/a/b/'", true)).toMatch(/did not accept your token/);
+
+    const readOnly = "remote: Permission to a/b.git denied to someone.\nfatal: unable to access 'https://github.com/a/b/': The requested URL returned error: 403";
+    expect(signInProblem(readOnly, true)).toMatch(/Contents: Read and write.*Permission to a\/b\.git denied/);
+    expect(signInProblem("remote: Repository not found.\nfatal: repository 'https://github.com/a/b/' not found", true)).toMatch(/cannot see this repository/);
+
+    expect(signInProblem(" ! [rejected] HEAD -> x (non-fast-forward)\nerror: failed to push some refs", true)).toBeNull();
+    expect(signInProblem("fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com", false)).toBeNull();
+  });
+
   let errWs: string;
   const gitDirOf = (id: string) => path.join(env.workspacesDir, id, 'git');
 

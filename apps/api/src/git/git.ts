@@ -115,11 +115,32 @@ export function runGit(args: string[], opts: GitOptions): Promise<string> {
         else if (err) {
           const clean = redactToken(String(stderr || err.message), opts.token);
           const timedOut = (err as { killed?: boolean }).killed === true;
-          reject(new GitError(`git ${args[0]} failed: ${clean.trim().split('\n').slice(-3).join(' ')}`, clean, timedOut));
+          const message = signInProblem(clean, Boolean(opts.token)) ?? `git ${args[0]} failed: ${clean.trim().split('\n').slice(-3).join(' ')}`;
+          reject(new GitError(message, clean, timedOut));
         } else resolve(stdout);
       },
     );
   });
+}
+
+/**
+ * What to do about it when git failed because of the GitHub token, or null for any other failure.
+ * Git asks for a username both when there is no token and when GitHub refuses the one it got.
+ */
+export function signInProblem(stderr: string, hasToken: boolean): string | null {
+  if (/could not read (Username|Password)|Authentication failed|Invalid username or token/i.test(stderr)) {
+    return hasToken
+      ? 'GitHub did not accept your token. It may have expired: save a new one in Settings.'
+      : 'GitHub asks for a sign-in to do this. Add a GitHub token in Settings, then try again.';
+  }
+  if (/returned error: 403/i.test(stderr)) {
+    const said = /^remote: (.+)$/m.exec(stderr)?.[1]?.trim();
+    return `Your GitHub token is not allowed to do this. It needs access to this repository with "Contents: Read and write".${said ? ` GitHub said: ${said}` : ''}`;
+  }
+  if (/Repository not found|repository '[^']*' not found/i.test(stderr)) {
+    return 'GitHub cannot find this repository, or your token cannot see this repository. Check the name, and the token in Settings.';
+  }
+  return null;
 }
 
 /**
