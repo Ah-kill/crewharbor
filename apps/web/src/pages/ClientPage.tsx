@@ -48,13 +48,13 @@ export function ClientPage() {
         <h2>Applications</h2>
         {apps.data?.length === 0 && <p className="muted" style={{ margin: 0 }}>No applications.</p>}
         {apps.data && apps.data.length > 0 && (
-          <table>
-            <thead><tr><th>Name</th><th>Slug</th><th>Origin</th><th>Description</th></tr></thead>
+          <table className="pick-table">
+            <thead><tr><th>Name</th><th className="phone-hide">Slug</th><th>Origin</th><th>Description</th></tr></thead>
             <tbody>
               {apps.data.map((a) => (
                 <tr key={a.id}>
                   <td><Link to={`/applications/${a.id}`}>{a.name}</Link></td>
-                  <td className="mono muted">{a.slug}</td>
+                  <td className="mono muted phone-hide">{a.slug}</td>
                   <td><span className="badge">{a.origin === 'new' ? 'new build' : 'existing repo'}</span></td>
                   <td className="muted">{a.description}</td>
                 </tr>

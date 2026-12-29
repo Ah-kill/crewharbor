@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, type ApplicationDetail, type EnvironmentRow, type GithubRepoSummary, type Repository, type SettingsWithGithub, type SharedWorkspace } from '../api';
+import { useAuth } from '../auth';
 import { useAction, useResource } from '../hooks';
 
 export function RepositoryCard({ appId, canEdit, onChange }: { appId: string; canEdit: boolean; onChange(r: Repository | null): void }) {
@@ -196,8 +197,16 @@ function CreateRepository(props: {
   );
 }
 
-export function WorkspacesCard({ appId, repo, environments }: { appId: string; repo: Repository | null; environments: EnvironmentRow[] }) {
+export function WorkspacesCard({ appId, repo, environments, canGrant, onAccessChanged }: {
+  appId: string;
+  repo: Repository | null;
+  environments: EnvironmentRow[];
+  /** May give people (and so themselves) access to this application. */
+  canGrant: boolean;
+  onAccessChanged(): Promise<void>;
+}) {
   const navigate = useNavigate();
+  const { me } = useAuth();
   const workspaces = useResource<SharedWorkspace[]>(`/applications/${appId}/workspaces`);
   const usable = environments.filter((e) => e.permissions.includes('environment.use'));
   const [creating, setCreating] = useState(false);
@@ -225,6 +234,13 @@ export function WorkspacesCard({ appId, repo, environments }: { appId: string; r
     e.preventDefault();
     void create.run();
   };
+  // Admins manage every application but only work in those they were given access to. Without this
+  // button, someone who runs the platform alone creates an application and is stuck here.
+  const grantSelf = useAction(async () => {
+    await api('POST', '/grants', { userId: me!.user.id, role: 'developer', scopeType: 'application', scopeId: appId });
+    await onAccessChanged();
+  });
+  const canGrantSelf = canGrant && !!me && environments.some((e) => !e.protected);
 
   return (
     <div className="card stack">
@@ -233,7 +249,21 @@ export function WorkspacesCard({ appId, repo, environments }: { appId: string; r
         {repo && usable.length > 0 && !creating && <button className="primary small" onClick={() => setCreating(true)}>New workspace</button>}
       </div>
       {!repo && <p className="muted" style={{ margin: 0 }}>Connect a repository first.</p>}
-      {repo && usable.length === 0 && <p className="muted" style={{ margin: 0 }}>You don't have working access to any environment of this application.</p>}
+      {usable.length === 0 && !canGrantSelf && repo && <p className="muted" style={{ margin: 0 }}>You don't have working access to any environment of this application.</p>}
+      {usable.length === 0 && canGrantSelf && (
+        <>
+          <p className="muted" style={{ margin: 0 }}>
+            You manage this application but cannot open its code yet. Give yourself access to work in it.
+            Protected environments, such as production, stay closed until you grant them one by one under Access.
+          </p>
+          {grantSelf.error && <div className="error">{grantSelf.error}</div>}
+          <div>
+            <button className="primary" disabled={grantSelf.pending} onClick={() => void grantSelf.run()}>
+              {grantSelf.pending ? 'Giving access…' : 'Give myself access'}
+            </button>
+          </div>
+        </>
+      )}
 
       {creating && (
         <form className="form" onSubmit={submit}>
@@ -271,8 +301,8 @@ export function WorkspacesCard({ appId, repo, environments }: { appId: string; r
       {remove.error && <div className="error">{remove.error}</div>}
       {workspaces.data && workspaces.data.length > 0 && (
         <div className="table-wrap">
-          <table>
-            <thead><tr><th>Branch</th><th>Environment</th><th>State</th><th>Last used</th><th /></tr></thead>
+          <table className="pick-table">
+            <thead><tr><th>Branch</th><th>Environment</th><th>State</th><th className="phone-hide">Last used</th><th /></tr></thead>
             <tbody>
               {workspaces.data.map((w) => (
                 <tr key={w.id}>
@@ -284,7 +314,7 @@ export function WorkspacesCard({ appId, repo, environments }: { appId: string; r
                   </td>
                   <td>{w.environmentName}</td>
                   <td>{w.state === 'ready' ? <span className="badge ok">ready</span> : <span className={`badge${w.state === 'failed' ? ' warn' : ''}`}>{w.state}</span>}</td>
-                  <td className="muted">{new Date(w.lastActiveAt).toLocaleString()}</td>
+                  <td className="muted phone-hide">{new Date(w.lastActiveAt).toLocaleString()}</td>
                   <td style={{ textAlign: 'right' }}>
                     {(!w.access || w.access === 'owner') && (
                       <button className="small danger" aria-label={`Delete workspace ${w.branch}`} disabled={remove.pending}

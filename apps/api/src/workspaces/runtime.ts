@@ -29,7 +29,7 @@ export interface WorkspaceRuntime {
    * A changed policy recreates the container (files live on the mounts and are kept).
    */
   ensure(ws: WorkspaceDirs, network?: NetworkPolicy): Promise<void>;
-  /** Kills every process the agent left behind (between runs). */
+  /** Kills every process the agent left behind (between runs). Rejects when that cannot be ensured. */
   recycle(workspaceId: string): Promise<void>;
   /** Stops the workspace's container (and proxy) to free memory; files are kept and `ensure` starts it again. */
   stop(workspaceId: string): Promise<void>;
@@ -160,7 +160,7 @@ const HOST_ONLY_ENV = new Set([
 export const RUNTIME_REVISION = 'r5';
 
 export function defaultImage(claudeCodeVersion: string): string {
-  return `sandcrew-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
+  return `crewharbor-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
 }
 const RUNTIME_DIR = fileURLToPath(new URL('../../../runtime/', import.meta.url));
 
@@ -278,7 +278,7 @@ export class DockerRuntime implements WorkspaceRuntime {
     const user = this.containerUser();
     const hash = DockerRuntime.policyHash(network, user);
 
-    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "sandcrew.policy"}}', name])
+    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "crewharbor.policy"}}', name])
       .then((s) => s.trim().split(' '), () => null);
     if (inspect && inspect[1] !== hash) {
       // Policy changed: rebuild the container and its network setup around the same files.
@@ -294,12 +294,12 @@ export class DockerRuntime implements WorkspaceRuntime {
     if (network.mode === 'restricted') {
       const net = DockerRuntime.networkName(ws.id);
       // --internal: no route to the outside world; the proxy is the only exit.
-      await this.docker(['network', 'create', '--internal', '--label', `sandcrew.workspace=${ws.id}`, net]).catch(() => undefined);
+      await this.docker(['network', 'create', '--internal', '--label', `crewharbor.workspace=${ws.id}`, net]).catch(() => undefined);
       await this.docker(['rm', '-f', proxy]).catch(() => undefined);
       await this.docker([
         'run', '-d',
         '--name', proxy,
-        '--label', `sandcrew.workspace=${ws.id}`,
+        '--label', `crewharbor.workspace=${ws.id}`,
         '--restart', 'unless-stopped',
         '--user', '1000:1000',
         '--cap-drop', 'ALL',
@@ -322,8 +322,8 @@ export class DockerRuntime implements WorkspaceRuntime {
     await this.docker([
       'run', '-d',
       '--name', name,
-      '--label', 'sandcrew.workspace=' + ws.id,
-      '--label', 'sandcrew.policy=' + hash,
+      '--label', 'crewharbor.workspace=' + ws.id,
+      '--label', 'crewharbor.policy=' + hash,
       '--init',
       '--user', userFlag(user),
       '--cap-drop', 'ALL',
@@ -360,7 +360,11 @@ export class DockerRuntime implements WorkspaceRuntime {
     // open; any surplus, or any failure, restarts the container (ends every process, keeps files).
     const name = DockerRuntime.containerName(workspaceId);
     const swept = await this.docker(['exec', '-e', 'PATH=/usr/bin:/bin', name, '/usr/bin/python3', '-I', '-c', SWEEP_SCRIPT, String(openTerminals(workspaceId))], { timeoutMs: 20_000 }).then(() => true, () => false);
-    if (!swept) await this.docker(['restart', '-t', '2', name]).catch(() => undefined);
+    if (swept) return;
+    // Callers start a run with someone's credential next, so a failure here must not pass silently.
+    await this.docker(['restart', '-t', '2', name]).catch(() => {
+      throw new Error('Could not end the processes left in this workspace, so nothing was started. Try again in a moment.');
+    });
   }
 
   stop(workspaceId: string): Promise<void> {
@@ -418,7 +422,7 @@ export class DockerRuntime implements WorkspaceRuntime {
     );
     options.signal.addEventListener('abort', () => {
       child.kill();
-      void this.recycle(workspaceId);
+      void this.recycle(workspaceId).catch(() => undefined);
     });
     return child as unknown as SpawnedProcess;
   }

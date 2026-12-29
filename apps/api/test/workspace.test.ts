@@ -1,9 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentDriver, AgentEvent, AgentRunInput } from '../src/agents/driver.js';
 import { runGit } from '../src/git/git.js';
+import { Vault } from '../src/vault/vault.js';
 import { withWorkspaceLock } from '../src/workspaces/paths.js';
 import { Client, PASSWORD, seedOrg, setup, type TestEnv } from './helpers.js';
 
@@ -110,10 +112,21 @@ describe('settings and credentials', () => {
     expect(r.statusCode).toBe(400);
   });
 
-  it('saves auth mode and model', async () => {
-    const r = await dev.request('PUT', '/api/me/settings', { authMode: 'subscription', defaultModel: 'opus' });
-    expect(r.json()).toMatchObject({ authMode: 'subscription', defaultModel: 'opus' });
-    await dev.request('PUT', '/api/me/settings', { authMode: 'api_key', defaultModel: 'default' });
+  it('does not take subscription tokens or the subscription mode', async () => {
+    expect((await dev.request('PUT', '/api/me/credentials/claude_oauth_token', { value: 'sk-ant-oat01-' + 'b'.repeat(40) })).statusCode).toBe(400);
+    for (const authMode of ['subscription', 'api_key']) {
+      expect((await dev.request('PUT', '/api/me/settings', { authMode, defaultModel: 'opus' })).statusCode).toBe(400);
+    }
+    const settings = (await dev.get('/api/me/settings')).json();
+    expect(settings.defaultModel).toBe('default');
+    expect(settings).not.toHaveProperty('authMode');
+    expect(Object.keys(settings.credentials)).toEqual(['anthropic_api_key', 'github_token']);
+  });
+
+  it('saves the model', async () => {
+    const r = await dev.request('PUT', '/api/me/settings', { defaultModel: 'opus' });
+    expect(r.json()).toEqual({ defaultModel: 'opus' });
+    await dev.request('PUT', '/api/me/settings', { defaultModel: 'default' });
   });
 });
 
@@ -380,12 +393,55 @@ describe('agent runs', () => {
     expect(evs.find((e) => e.kind === 'tool_result')?.data.output).toBe('PAYMENT_SECRET=[redacted]');
   });
 
-  it('needs a credential for the chosen mode', async () => {
-    await dev.request('PUT', '/api/me/settings', { authMode: 'subscription' });
-    const r = await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'hi', mode: 'plan' });
-    expect(r.statusCode).toBe(400);
-    expect(r.json().error.message).toMatch(/subscription token/);
-    await dev.request('PUT', '/api/me/settings', { authMode: 'api_key' });
+  it('uses the API key only: a subscription saved in the past is neither used nor deleted', async () => {
+    const vault = Vault.fromKey(randomBytes(32).toString('base64'));
+    const [me] = await env.db.system((q) => q.query<{ id: string; org_id: string }>("SELECT id, org_id FROM users WHERE email = 'dev@acme.test'"));
+    const mode = (value: string) => env.db.system((q) => q.query(
+      `INSERT INTO user_agent_settings (user_id, org_id, auth_mode) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET auth_mode = EXCLUDED.auth_mode`,
+      [me!.id, me!.org_id, value],
+    ));
+    // What an installation from before the change can still hold.
+    await mode('subscription');
+    await env.db.system((q) => q.query(
+      `INSERT INTO user_credentials (org_id, user_id, kind, ciphertext, hint) VALUES ($1, $2, 'claude_oauth_token', $3, '…old')`,
+      [me!.org_id, me!.id, vault.encrypt('sk-ant-oat01-' + 'c'.repeat(40))],
+    ));
+    const [key] = await env.db.system((q) => q.query<{ ciphertext: string; hint: string }>(
+      `DELETE FROM user_credentials WHERE user_id = $1 AND kind = 'anthropic_api_key' RETURNING ciphertext, hint`, [me!.id],
+    ));
+    const authEnvs: Record<string, string | undefined>[] = [];
+    script = async function* (input) {
+      authEnvs.push({ key: input.env.ANTHROPIC_API_KEY, token: input.env.CLAUDE_CODE_OAUTH_TOKEN });
+    };
+    try {
+      const settings = await dev.get('/api/me/settings');
+      expect(settings.statusCode).toBe(200);
+      expect(settings.json().credentials.anthropic_api_key).toEqual({ saved: false });
+      const refused = await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'hi', mode: 'plan' });
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json().error.message).toBe('No Anthropic API key saved. Add one in Settings.');
+      expect(authEnvs).toEqual([]);
+    } finally {
+      await env.db.system((q) => q.query(
+        `INSERT INTO user_credentials (org_id, user_id, kind, ciphertext, hint) VALUES ($1, $2, 'anthropic_api_key', $3, $4)`,
+        [me!.org_id, me!.id, key!.ciphertext, key!.hint],
+      ));
+    }
+    // With a key, the old choice no longer matters.
+    const { sessionId } = (await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'hi', mode: 'plan' })).json();
+    await waitIdle(sessionId);
+    expect(authEnvs).toEqual([{ key: expect.stringMatching(/^sk-ant-api03-/), token: undefined }]);
+    const stored = () => env.db.system((q) => q.query("SELECT 1 FROM user_credentials WHERE user_id = $1 AND kind = 'claude_oauth_token'", [me!.id]));
+    expect(await stored()).toHaveLength(1);
+    // Its owner, and nobody else, sees that it is still there and can delete it.
+    expect((await dev.get('/api/me/settings')).json().unusedClaudeToken).toBe(true);
+    expect((await other.get('/api/me/settings')).json().unusedClaudeToken).toBe(false);
+    await other.request('DELETE', '/api/me/credentials/claude_oauth_token');
+    expect(await stored()).toHaveLength(1);
+    expect((await dev.request('DELETE', '/api/me/credentials/claude_oauth_token')).statusCode).toBe(200);
+    expect(await stored()).toHaveLength(0);
+    expect((await dev.get('/api/me/settings')).json().unusedClaudeToken).toBe(false);
+    await mode('api_key');
   });
 });
 

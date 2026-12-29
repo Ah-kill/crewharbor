@@ -42,6 +42,24 @@ test.describe('admin onboards a client', () => {
     await expect(page.getByRole('link', { name: 'acme/payments' })).toBeVisible();
   });
 
+  test('an admin who works alone can open an application they just created', async ({ page }) => {
+    await loginAs(page, 'admin');
+    await page.getByRole('link', { name: 'Clients' }).first().click();
+    await page.getByRole('button', { name: 'New client' }).click();
+    await page.getByLabel('Name').fill('Solo Studio');
+    await page.getByRole('button', { name: 'Create client' }).click();
+    await page.getByRole('button', { name: 'New application' }).click();
+    await page.getByLabel('Name').fill('Side Project');
+    await page.getByRole('button', { name: 'Create application' }).click();
+    const envs = page.locator('table').first();
+    await expect(envs.getByText('can work here')).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Give myself access' }).click();
+    await expect(envs.getByRole('row', { name: /^development/ }).getByText('can work here')).toBeVisible();
+    await expect(envs.getByRole('row', { name: /production/ }).getByText('view only')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Give myself access' })).toHaveCount(0);
+  });
+
   test('grants the developer access to the application', async ({ page }) => {
     await loginAs(page, 'admin');
     await openPaymentService(page);

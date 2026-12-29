@@ -77,12 +77,13 @@ export interface UserRow {
   status: 'active' | 'disabled'; createdAt: string; lastLoginAt: string | null; mfaEnabled: boolean;
 }
 
-export type CredentialKind = 'anthropic_api_key' | 'claude_oauth_token' | 'github_token';
+export type CredentialKind = 'anthropic_api_key' | 'github_token';
 
 export interface AgentSettings {
-  authMode: 'api_key' | 'subscription';
   defaultModel: string;
   credentials: Record<CredentialKind, { saved: boolean; hint?: string; updatedAt?: string }>;
+  /** A Claude subscription token saved with an older version. Never used; can only be deleted. */
+  unusedClaudeToken?: boolean;
 }
 
 export interface ModelOption {
@@ -105,11 +106,23 @@ export interface GitFile { path: string; code: string; status: 'modified' | 'add
 export interface GitStatus { branch: string; detached?: boolean; head?: string | null; ahead: number; behind: number; files: GitFile[]; baseBranch: string; defaultBranch: string }
 
 export interface AgentSession {
-  id: string; title: string; model: string; authMode: string; costUsd: number;
+  id: string; title: string; model: string; costUsd: number;
   inputTokens: number; outputTokens: number; createdAt: string; updatedAt: string;
 }
 
 export interface AgentEventRow { id: string; sessionId?: string; kind: string; data: Record<string, any>; createdAt: string }
+
+/** What a teammate may do: `read` files, also `run` commands, or also `edit` files. */
+export type AgentAccess = 'read' | 'run' | 'edit';
+
+/** One teammate of an application's agent team. The conversation itself is the lead and is not listed. */
+export interface TeamAgent {
+  id: string; name: string; title: string; description: string; prompt: string;
+  /** null = the same model as the lead. */
+  model: string | null;
+  access: AgentAccess; enabled: boolean; position: number; updatedAt: string;
+}
+export interface AgentTeam { agents: TeamAgent[]; canEdit: boolean }
 
 export interface AuditRow {
   id: string; occurredAt: string; action: string; outcome: string; actorEmail: string | null;
@@ -165,3 +178,16 @@ export interface PullRequestDetail extends PullRequestSummary {
 }
 
 export interface BranchList { current: string; local: string[]; remote: string[] }
+
+// ---- notifications ----------------------------------------------------------
+
+export interface PushDevices {
+  /** What a browser needs to accept pushes from this server only. */
+  publicKey: string;
+  devices: { id: string; label: string; createdAt: string }[];
+}
+
+/** Something the signed-in user should look at. `url` is a path in this app. */
+export interface AttentionItem {
+  id: string; kind: 'approval' | 'finished' | 'failed'; title: string; body: string; url: string; at: string;
+}

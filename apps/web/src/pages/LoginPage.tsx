@@ -53,7 +53,7 @@ export function LoginPage() {
         <form className="card form" onSubmit={submit}>
           <div>
             <h1>Sign in</h1>
-            <p className="muted" style={{ margin: 0 }}>Sandcrew</p>
+            <p className="muted" style={{ margin: 0 }}>Crewharbor</p>
           </div>
           {notice && <div className="error" role="alert">{notice}</div>}
           <label>

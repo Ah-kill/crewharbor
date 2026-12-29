@@ -74,7 +74,7 @@ describe('DockerRuntime runs the container as that user', () => {
   });
 
   it('rebuilds a container that was created for another user', async () => {
-    const label = (args: string[]) => args.find((a) => a.startsWith('sandcrew.policy='));
+    const label = (args: string[]) => args.find((a) => a.startsWith('crewharbor.policy='));
     const first = label(await ensure({ uid: 1000, gid: 1000 }));
     runs = [];
     expect(label(await ensure({ uid: 998, gid: 996 }))).not.toBe(first);

@@ -66,6 +66,8 @@ interface Prepared {
   rows: number;
 }
 
+const RUN_IN_PROGRESS = 'Another person is running Claude in this workspace. The terminal can open once the run ends.';
+
 /** Writes a notice in the terminal itself, dimmed, on its own line. */
 const notice = (text: string) => Buffer.from(`\r\n\x1b[2m[${text}]\x1b[0m\r\n`, 'utf8');
 
@@ -79,6 +81,10 @@ export async function terminalRoutes(app: FastifyInstance, deps: RouteDeps) {
   /** Who has each open terminal, so Claude never runs with another person's terminal in the same container. */
   const owners = new Map<EndFn, { wsId: string; userId: string }>();
   registerTerminalUsers((id) => [...owners.values()].filter((o) => o.wsId === id).map((o) => o.userId));
+  const someoneElseRuns = (id: string, userId: string) => {
+    const runUser = agents.runUser(id);
+    return runUser !== undefined && runUser !== userId;
+  };
 
   const record = (p: Prepared, action: string, details: Record<string, unknown>, outcome: 'success' | 'failure' = 'success') =>
     db
@@ -150,10 +156,7 @@ export async function terminalRoutes(app: FastifyInstance, deps: RouteDeps) {
         }
         // A terminal shares the container (and uid) with Claude: never open one while another
         // person's run, with their credential in its environment, is active.
-        const runUser = agents.runUser(id);
-        if (runUser && runUser !== user.id) {
-          throw new HttpError(409, 'run_in_progress', 'Another person is running Claude in this workspace. The terminal can open once the run ends.');
-        }
+        if (someoneElseRuns(id, user.id)) throw new HttpError(409, 'run_in_progress', RUN_IN_PROGRESS);
         if (req.ws && countFor(id) >= MAX_TERMINALS_PER_WORKSPACE) {
           throw new HttpError(409, 'too_many_terminals', `At most ${MAX_TERMINALS_PER_WORKSPACE} terminals can be open in a workspace. Close one and try again.`);
         }
@@ -174,6 +177,12 @@ export async function terminalRoutes(app: FastifyInstance, deps: RouteDeps) {
 
   function serve(socket: WebSocket, p: Prepared) {
     const wsId = p.ws.id;
+    // Checked again here: a run may have been reserved since the preHandler. Nothing is awaited
+    // between this and `owners.set` below, which in turn makes AgentManager.start refuse others.
+    if (someoneElseRuns(wsId, p.user.id)) {
+      socket.close(4409, RUN_IN_PROGRESS);
+      return;
+    }
     const set = open.get(wsId) ?? new Set();
     open.set(wsId, set);
     // Re-checked here: two upgrades may have passed the preHandler at the same time.

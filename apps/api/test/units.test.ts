@@ -9,7 +9,7 @@ import { decideTool, redactSecrets } from '../src/agents/tool-policy.js';
 import { agentEnv, mapSdkMessage } from '../src/agents/driver.js';
 import { resolveInRepo } from '../src/workspaces/files.js';
 import { parseGithubRepo } from '../src/git/github.js';
-import { validateCredential } from '../src/settings/credentials.js';
+import { CREDENTIAL_KINDS, validateCredential } from '../src/settings/credentials.js';
 
 describe('vault', () => {
   const vault = Vault.fromKey(randomBytes(32).toString('base64'));
@@ -39,7 +39,7 @@ describe('credential validation', () => {
   it('accepts the right shapes and rejects mix-ups', () => {
     expect(validateCredential('anthropic_api_key', ' sk-ant-api03-abcdefghijklmnopqrstuvwxyz ')).toBe('sk-ant-api03-abcdefghijklmnopqrstuvwxyz');
     expect(() => validateCredential('anthropic_api_key', 'sk-ant-oat01-abcdefghijklmnopqrstuvwxyz')).toThrow(/sk-ant-api/);
-    expect(validateCredential('claude_oauth_token', 'sk-ant-oat01-abcdefghijklmnopqrstuvwxyz')).toBeTruthy();
+    expect(CREDENTIAL_KINDS).toEqual(['anthropic_api_key', 'github_token']); // no Claude.ai logins or subscription tokens
     expect(() => validateCredential('github_token', 'not-a-token')).toThrow();
   });
 });

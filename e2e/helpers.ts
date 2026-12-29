@@ -40,3 +40,32 @@ export async function openWorkspace(page: Page) {
   await page.getByRole('link', { name: 'feature/retry' }).click();
   await expect(page.getByText('ABC Technologies / Payment Service')).toBeVisible();
 }
+
+/** What the e2e server is told to push to. It records the address and contacts nobody. */
+export const PUSH_ENDPOINT = 'https://fcm.googleapis.com/fcm/send/e2e';
+
+/**
+ * Stands in for the parts of the Push API that need Google's servers or a person answering the
+ * browser's question. The service worker is the real one.
+ */
+export async function fakePush(page: Page, answer: 'granted' | 'denied') {
+  await page.addInitScript(({ answer, endpoint }) => {
+    const permission = 'e2e-permission';
+    const subscribed = 'e2e-subscribed';
+    Object.defineProperty(Notification, 'permission', { get: () => localStorage.getItem(permission) ?? 'default' });
+    Notification.requestPermission = () => {
+      localStorage.setItem(permission, answer);
+      return Promise.resolve(answer);
+    };
+    const subscription = { endpoint, unsubscribe: () => Promise.resolve(localStorage.removeItem(subscribed)).then(() => true) } as unknown as PushSubscription;
+    PushManager.prototype.getSubscription = () => Promise.resolve(localStorage.getItem(subscribed) ? subscription : null);
+    PushManager.prototype.subscribe = (options) => {
+      // The key has to be a P-256 point, or a real browser would refuse it.
+      if ((options?.applicationServerKey as Uint8Array).length !== 65) return Promise.reject(new Error('bad applicationServerKey'));
+      localStorage.setItem(subscribed, '1');
+      return Promise.resolve(subscription);
+    };
+    // Playwright's small headless browser refuses every notification.
+    ServiceWorkerRegistration.prototype.showNotification = () => Promise.resolve();
+  }, { answer, endpoint: PUSH_ENDPOINT });
+}

@@ -26,11 +26,16 @@ export function ChangesPanel({ wsId, status, onOpenDiff, onChanged, log, busy, r
   const [pr, setPr] = useState<{ title: string; body: string } | null>(null);
   const [prUrl, setPrUrl] = useState<string>();
   const [review, setReview] = useState<Review>();
+  /** The last thing that worked. Phones have no output panel to read it in. */
+  const [done, setDone] = useState<string>();
 
   const act = useAction(async (label: string, fn: () => Promise<unknown>) => {
     log(`${label}…`);
+    setDone(undefined);
     const out = await fn();
-    log(`${label}: done${typeof out === 'string' ? ` ${out}` : ''}`);
+    const line = `${label}: done${typeof out === 'string' ? ` ${out}` : ''}`;
+    log(line);
+    setDone(line);
     await onChanged();
   });
 
@@ -102,7 +107,8 @@ export function ChangesPanel({ wsId, status, onOpenDiff, onChanged, log, busy, r
       {!readOnly && (
         <>
           <div className="form-row">
-            <button disabled={busy || act.pending || protectedBranch} title={protectedBranch ? 'Create a feature branch first' : ''}
+            <button className={compact && status.ahead > 0 && !protectedBranch ? 'primary' : ''}
+              disabled={busy || act.pending || protectedBranch} title={protectedBranch ? 'Create a feature branch first' : ''}
               onClick={() => void act.run('Push', () => api('POST', `/workspaces/${wsId}/git/push`))}>
               Push
             </button>
@@ -126,6 +132,7 @@ export function ChangesPanel({ wsId, status, onOpenDiff, onChanged, log, busy, r
       )}
       {prUrl && <a href={prUrl} target="_blank" rel="noreferrer">View pull request ↗</a>}
       {act.error && <div className="error">{act.error}</div>}
+      {compact && done && <div className="badge ok changes-done" role="status">{done}</div>}
 
       <Section title="History">
         <History wsId={wsId} branch={status.branch} onOpen={(sha) => void openCommit.run(sha)} pending={openCommit.pending} />

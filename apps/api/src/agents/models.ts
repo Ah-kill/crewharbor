@@ -4,10 +4,9 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 /**
  * Models are discovered live, never hard-coded:
  * 1. Claude Code itself reports the models available to the signed-in account
- *    (`supportedModels()`), for both API keys and subscription tokens. Aliases such as
- *    "default", "opus" and "sonnet" always resolve to the newest model, so new releases
- *    appear as soon as Claude Code is updated.
- * 2. For API keys, Anthropic's Models API adds every specific model id the key can use,
+ *    (`supportedModels()`). Aliases such as "default", "opus" and "sonnet" always resolve
+ *    to the newest model, so new releases appear as soon as Claude Code is updated.
+ * 2. Anthropic's Models API adds every specific model id the caller's API key can use,
  *    so a model released after the installed Claude Code is still selectable.
  * The probe starts Claude Code without sending a prompt, so it costs no tokens.
  */

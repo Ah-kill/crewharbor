@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { analyzeCommand } from '../src/agents/command-parse.js';
-import { classifyAws, decideTool, type PolicyContext } from '../src/agents/tool-policy.js';
+import { classifyAws, decideTool, gitCommand, isClaudeCodeFile, type PolicyContext } from '../src/agents/tool-policy.js';
 
 /**
  * The shell side of the tool policy: high-risk commands (databases, migrations, deploys,
@@ -371,6 +371,56 @@ describe('protected environments', () => {
 
   it('leave non-protected environments as before', () => {
     expectAll(['node scripts/fix.js', 'npm install', 'npm run build', 'touch a', 'ls > files.txt', 'echo $(date)', 'make'], 'allow', DEV);
+  });
+});
+
+describe('git: the subcommand decides, wherever it is on the command line', () => {
+  it('finds it behind the global options', () => {
+    const sub = (c: string) => gitCommand(analyzeCommand(c).commands[0]!.argv)?.sub;
+    expect(sub('git status')).toBe('status');
+    expect(sub('git -C push status')).toBe('status'); // the value of an option is not the subcommand
+    expect(sub('git --no-pager -C dir --git-dir=x --work-tree y log')).toBe('log');
+    expect(sub('git -c color.ui=always --namespace n diff')).toBe('diff');
+    expect(sub('git --version')).toBeUndefined();
+    expect(sub('npm push')).toBeUndefined();
+  });
+
+  it('denies pushing and configuration', () => {
+    expectAll([
+      'git push', 'git -C . push origin main', 'git --no-pager push', 'git -c http.sslVerify=true push', 'git --git-dir=.git push', 'git --git-dir .git --work-tree . push',
+      'cd src && git -C .. push', 'sh -c "git -C . push"', 'env A=1 git -P push', '/usr/bin/git -C . push', 'git send-pack origin', 'git subtree push --prefix x origin main',
+      'git lfs push origin main', 'git -C . remote add x y', 'git -C . config user.name x', 'git --no-pager credential fill', 'git -c alias.up=push up',
+    ], 'deny');
+    expect(decideTool(repo, 'PowerShell', { command: 'git -C . push' }).action).toBe('deny');
+    expect(decideTool(repo, 'Monitor', { command: 'git -C . push' }).action).toBe('deny');
+  });
+
+  it('asks before discarding work or when the subcommand is not known', () => {
+    expectAll(['git -C . reset --hard', 'git --no-pager clean -fd', 'git $ACTION origin'], 'ask');
+  });
+
+  it('leaves other commands alone', () => {
+    expectAll(['git -C . status', 'git --no-pager log --oneline -5', 'git -C push diff', 'git log --grep push', 'git -c color.ui=never show HEAD'], 'allow');
+  });
+});
+
+describe('planning runs and files of Claude Code itself', () => {
+  it('no tool changes files while planning', () => {
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+      expect(decideTool(repo, tool, { file_path: 'a.ts' }, undefined, { planning: true })).toMatchObject({ action: 'deny', reason: expect.stringMatching(/planning/) });
+      expect(decideTool(repo, tool, { file_path: 'a.ts' }).action).toBe('allow');
+    }
+    expect(decideTool(repo, 'Read', { file_path: 'a.ts' }, undefined, { planning: true }).action).toBe('allow');
+  });
+
+  it('recognises its plans and saved output, and nothing else outside the checkout', () => {
+    const own = (tool: string, file: string) => isClaudeCodeFile('/home/agent/.claude', tool, { file_path: file });
+    expect(own('Write', '/home/agent/.claude/plans/a.md')).toBe(true);
+    expect(own('Read', '/home/agent/.claude/projects/p/s/tool-results/x.txt')).toBe(true);
+    for (const [tool, file] of [
+      ['Write', '/home/agent/.claude/projects/p/s.jsonl'], ['Write', '/home/agent/.claude/settings.json'], ['Read', '/home/agent/.claude/.credentials.json'],
+      ['Read', '/home/agent/.claude/plans/../.credentials.json'], ['Read', '/etc/passwd'], ['Read', 'plans/a.md'], ['Bash', '/home/agent/.claude/plans/a.md'],
+    ] as const) expect(own(tool, file), `${tool} ${file}`).toBe(false);
   });
 });
 

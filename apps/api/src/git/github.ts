@@ -44,7 +44,7 @@ async function gh<T>(token: string, method: string, path: string, body?: unknown
       authorization: `Bearer ${token}`,
       accept: 'application/vnd.github+json',
       'x-github-api-version': '2022-11-28',
-      'user-agent': 'sandcrew',
+      'user-agent': 'crewharbor',
       ...(body ? { 'content-type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,

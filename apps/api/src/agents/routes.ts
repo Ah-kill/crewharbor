@@ -15,11 +15,11 @@ import { resolveVariables } from '../variables/variables.js';
 import { awsSecretValues, issueAwsEnvForRun } from '../aws/aws.js';
 import { getStsClient } from '../aws/sts.js';
 import { requireWithinBudget } from '../org/budgets.js';
-import { terminalUsers } from '../workspaces/terminal-registry.js';
 import { registerRunCheck } from './housekeeping.js';
 import path from 'node:path';
 import type { ServerResponse } from 'node:http';
-import type { StoredEvent } from './manager.js';
+import { requireNoOtherTerminal, type StoredEvent } from './manager.js';
+import { loadTeam } from './team.js';
 
 const idParam = z.object({ id: z.string().uuid() });
 /** Largest transcript returned at once; conversations are far smaller in practice. */
@@ -55,14 +55,9 @@ export async function agentRoutes(app: FastifyInstance, deps: RouteDeps) {
   app.get('/models', async (req) => {
     const { user } = caller(req);
     const refresh = (req.query as { refresh?: string }).refresh === 'true';
-    const { auth, apiKey } = await db.tenant(user.orgId, async (q) => {
-      const settings = await readAgentSettings(q, user.id);
-      const auth = await claudeAuthEnv(q, vault, user.id).catch(() => ({ env: {}, mode: settings.authMode }));
-      const apiKey = settings.authMode === 'api_key' ? await readCredential(q, vault, user.id, 'anthropic_api_key') : undefined;
-      return { auth, apiKey };
-    });
+    const apiKey = await db.tenant(user.orgId, (q) => readCredential(q, vault, user.id, 'anthropic_api_key'));
     const probeDir = path.join(workspacesDir, '.model-probe', user.id);
-    return listModels(`${user.id}:${auth.mode}`, { env: agentEnv(probeDir, auth.env), probeDir, apiKey, refresh });
+    return listModels(user.id, { env: agentEnv(probeDir, apiKey ? { ANTHROPIC_API_KEY: apiKey } : {}), probeDir, apiKey, refresh });
   });
 
   app.get('/system/claude-code', async () => claudeCodeVersions());
@@ -159,22 +154,20 @@ export async function agentRoutes(app: FastifyInstance, deps: RouteDeps) {
     const body = runBody.parse(req.body);
     const ctx = await db.tenant(user.orgId, async (q) => {
       const ws = await loadWorkspace(q, user, id);
-      // In a shared workspace, Claude (with this user's credential in its environment) never
-      // runs while someone else has a terminal in the same container.
-      if (terminalUsers(id).some((u) => u !== user.id)) {
-        throw HttpError.conflict('Another person has a terminal open in this workspace. Claude can run once it is closed.');
-      }
+      // Refused early; checked again at the moment the run is reserved (AgentManager.start).
+      requireNoOtherTerminal(id, user.id);
       // The developer's monthly Claude budget (org default or personal override); 403 when spent.
       await requireWithinBudget(q, user.orgId, user.id);
       const settings = await readAgentSettings(q, user.id);
-      const auth = await claudeAuthEnv(q, vault, user.id);
+      const authEnv = await claudeAuthEnv(q, vault, user.id);
       const vars = await resolveVariables(q, vault, ws.environmentId);
       const [extra] = await q.query<{ protected: boolean; instructions: string }>(
         `SELECT e.protected, a.agent_instructions AS instructions
            FROM environments e JOIN applications a ON a.id = e.application_id WHERE e.id = $1`,
         [ws.environmentId],
       );
-      return { ws, model: body.model ?? settings.defaultModel, auth, vars, protected: extra?.protected ?? true, instructions: extra?.instructions ?? '' };
+      const team = await loadTeam(q, ws.applicationId);
+      return { ws, model: body.model ?? settings.defaultModel, authEnv, vars, team, protected: extra?.protected ?? true, instructions: extra?.instructions ?? '' };
     });
     const paths = workspacePaths(workspacesDir, id);
     // Short-lived AWS credentials when the environment has a role configured. A failure is
@@ -202,8 +195,8 @@ export async function agentRoutes(app: FastifyInstance, deps: RouteDeps) {
         protected: ctx.protected,
         labels: { client: ctx.ws.clientName, application: ctx.ws.applicationName, environment: ctx.ws.environmentName, branch: ctx.ws.branch },
         instructions: ctx.instructions,
-        authEnv: ctx.auth.env,
-        authMode: ctx.auth.mode,
+        team: ctx.team,
+        authEnv: ctx.authEnv,
         // Broker values win over any same-named variable.
         appEnv: { ...ctx.vars.env, ...(aws ?? {}) },
         appSecrets: [...ctx.vars.secretValues, ...awsSecretValues(aws)],
@@ -277,7 +270,7 @@ export async function agentRoutes(app: FastifyInstance, deps: RouteDeps) {
       if (!isAdmin && !isOwner) throw HttpError.notFound('Conversation not found');
       const events = await q.query<{ id: string; kind: string; data: unknown; createdAt: string }>(
         `SELECT id::text AS id, kind, data, created_at AS "createdAt" FROM agent_events
-          WHERE session_id = $1 ORDER BY id LIMIT ${MAX_TRANSCRIPT_EVENTS}`,
+          WHERE session_id = $1 ORDER BY agent_events.id LIMIT ${MAX_TRANSCRIPT_EVENTS}`, // a bare "id" would be the text column: 10 before 9
         [id],
       );
       if (s.userId !== user.id) {

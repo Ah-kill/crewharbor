@@ -132,7 +132,7 @@ export function UsagePage() {
 
           <p className="muted usage-note">
             Days are in UTC. A conversation counts on the day it started, including later turns.
-            Costs are as reported by Claude Code; subscription use shows the equivalent API cost.
+            Costs are as reported by Claude Code.
           </p>
         </div>
       )}

@@ -25,12 +25,11 @@ test.describe('Claude and GitHub settings', () => {
     expect(await page.content()).not.toContain(API_KEY);
   });
 
-  test('subscription mode explains claude setup-token', async ({ page }) => {
-    await page.getByRole('radio', { name: 'Claude subscription' }).click();
-    await expect(page.getByLabel('Claude subscription token')).toBeVisible();
-    await expect(page.getByText('claude setup-token')).toBeVisible();
-    await page.getByRole('radio', { name: 'API key' }).click();
-    await expect(page.getByText('Saved …WXYZ')).toBeVisible();
+  test('takes an API key only, not a Claude subscription', async ({ page }) => {
+    const section = page.locator('section', { has: page.getByRole('heading', { name: 'How Claude signs in' }) });
+    await expect(section.getByText('Saved …WXYZ')).toBeVisible();
+    await expect(section.getByRole('radio')).toHaveCount(0);
+    await expect(section).not.toContainText(/subscription|setup-token/i);
   });
 
   test('lists models live from Claude Code and saves a choice', async ({ page }) => {

@@ -4,6 +4,7 @@
  * - a seeded org with an admin and a developer
  * - a local bare git repository standing in for GitHub (no network, no tokens)
  * - a scripted agent instead of Claude (no credentials, no cost)
+ * - phone notifications recorded instead of sent (the push services are never called)
  *
  * Everything else (HTTP, auth, permissions, git, files, streaming) is the production code.
  */
@@ -55,6 +56,9 @@ await db.system(async (q) => {
   );
 });
 
+/** The device addresses that would have been woken, in order. */
+const pushes: string[] = [];
+
 const app = await buildApp({
   config: loadConfig({ WEB_ORIGIN, LOG_LEVEL: 'warn' }),
   db,
@@ -62,6 +66,10 @@ const app = await buildApp({
   workspacesDir,
   remoteFor: (owner, name) => path.join(remotes, owner, `${name}.git`),
   agentDriver: new ScriptedDriver(),
+  pushFetch: async (url) => {
+    pushes.push(String(url));
+    return new Response(null, { status: 201 });
+  },
 });
 
 // Lets tests inspect the fake GitHub remote.
@@ -69,6 +77,9 @@ app.get('/e2e/remote-branches', { config: { public: true } }, async () => {
   const out = await runGit(['branch', '--list', '--format=%(refname:short)'], { cwd: bare });
   return out.split('\n').filter(Boolean);
 });
+
+// Lets tests see which devices were woken.
+app.get('/e2e/pushes', { config: { public: true } }, async () => pushes);
 
 await app.listen({ host: '127.0.0.1', port: PORT });
 console.log(`e2e api ready on ${PORT} (data in ${root})`);

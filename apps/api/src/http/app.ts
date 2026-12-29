@@ -14,6 +14,8 @@ import { auditRoutes } from '../audit/routes.js';
 import { settingsRoutes } from '../settings/routes.js';
 import { workspaceRoutes } from '../workspaces/routes.js';
 import { agentRoutes } from '../agents/routes.js';
+import { teamRoutes } from '../agents/team-routes.js';
+import { notificationRoutes } from '../notifications/routes.js';
 import { variableRoutes } from '../variables/routes.js';
 import { terminalRoutes } from '../terminal/routes.js';
 import { awsRoutes } from '../aws/routes.js';
@@ -50,6 +52,8 @@ export interface AppDeps {
   agentDriver?: AgentDriver;
   /** Where Claude runs. main.ts passes Docker; omitted (tests) means local. */
   runtime?: WorkspaceRuntime;
+  /** How push services are called. Tests pass a local stand-in. */
+  pushFetch?: typeof fetch;
 }
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -124,6 +128,8 @@ export async function buildApp(appDeps: AppDeps): Promise<FastifyInstance> {
     await settingsRoutes(api, deps);
     await workspaceRoutes(api, deps);
     await agentRoutes(api, deps);
+    await teamRoutes(api, deps);
+    await notificationRoutes(api, deps);
     await variableRoutes(api, deps);
     await terminalRoutes(api, deps);
     await awsRoutes(api, deps);

@@ -313,6 +313,40 @@ describe('agent runs: policy context, audit and limits', () => {
     expect(decisions.at(-1)).toMatchObject({ behavior: 'deny' });
   });
 
+  it('no event carries a secret, whichever way it was recorded', async () => {
+    script = async function* (input) {
+      await input.canUseTool('Bash', { command: `git push https://${API_SECRET}@example.com` }, noSignal());
+      await input.beforeTool!({ name: 'Write', input: { file_path: '/elsewhere/x', content: API_SECRET }, toolUseId: 't1' });
+      await input.canUseTool('Bash', { command: `rm -rf ${API_SECRET}` }, noSignal());
+      await input.canUseTool('ExitPlanMode', { plan: `Use ${API_SECRET}` }, noSignal());
+      yield { kind: 'text', text: `It is ${API_SECRET}` };
+    };
+    const { sessionId } = (await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: `use ${API_SECRET}`, mode: 'execute' })).json();
+    const request = await waitFor(async () => (await events(sessionId)).find((e) => e.kind === 'approval_request'));
+    await dev.post(`/api/workspaces/${wsId}/agent/approvals/${request.data.approvalId}`, { allow: false });
+    const evs = await waitIdle(sessionId);
+    expect(evs.map((e) => e.kind)).toEqual(['user', 'status', 'policy_denied', 'policy_denied', 'approval_request', 'approval_decision', 'plan', 'text', 'status']);
+    expect(JSON.stringify(evs)).not.toContain(API_SECRET);
+    expect(request.data.input).toEqual({ command: 'rm -rf [redacted]' });
+    expect(evs.find((e) => e.kind === 'plan')?.data.plan).toBe('Use [redacted]');
+  });
+
+  it('a call refused before Claude Code asked is reported once', async () => {
+    const answers: unknown[] = [];
+    script = async function* (input) {
+      const command = { command: 'git push' };
+      answers.push(await input.beforeTool!({ name: 'Bash', input: command, toolUseId: 't1' }));
+      answers.push(await input.canUseTool('Bash', command, { ...(noSignal() as object), toolUseID: 't1' } as never));
+      // Decisions other than a refusal are only recorded when the developer is asked.
+      answers.push(await input.beforeTool!({ name: 'Bash', input: { command: 'rm -rf build' }, toolUseId: 't2' }));
+      answers.push(await input.beforeTool!({ name: 'Bash', input: { command: 'ls' }, toolUseId: 't3' }));
+    };
+    const { sessionId } = (await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'twice', mode: 'execute' })).json();
+    const evs = await waitIdle(sessionId);
+    expect(answers).toMatchObject([{ action: 'deny' }, { behavior: 'deny' }, { action: 'ask' }, { action: 'allow' }]);
+    expect(evs.map((e) => e.kind)).toEqual(['user', 'status', 'policy_denied', 'status']);
+  });
+
   it('in production, asks before anything outside the read-only allowlist, and says why', async () => {
     let readOnly: unknown;
     let prompt = '';
@@ -362,20 +396,79 @@ describe('agent runs: policy context, audit and limits', () => {
   });
 });
 
+/** For runs started on a manager of the test's own, in the development workspace. */
+async function runContext(): Promise<RunContext> {
+  const paths = workspacePaths(workspacesDir, wsId);
+  const [application] = await db.system((q) => q.query<{ client_id: string }>('SELECT client_id FROM applications WHERE id = $1', [appId]));
+  return {
+    orgId, userId: devUserId, workspaceId: wsId, repoDir: paths.repo, homeDir: paths.home, dirs: paths,
+    clientId: application!.client_id, applicationId: appId, environmentId: devEnvId,
+    environmentKind: 'development', protected: false,
+    labels: { client: 'c', application: 'a', environment: 'e', branch: 'b' },
+    authEnv: {}, appEnv: {}, appSecrets: [], network: { mode: 'restricted', hosts: [] },
+  };
+}
+
+describe('processes left in the container', () => {
+  it('are ended before the credential enters it, and again after the run', async () => {
+    const order: string[] = [];
+    const runtime: WorkspaceRuntime = {
+      ...localRuntime,
+      ensure: async () => void order.push('ensure'),
+      recycle: async () => void order.push('recycle'),
+    };
+    const recorder: AgentDriver = {
+      async *run() {
+        order.push('claude');
+        yield { kind: 'text', text: 'done' };
+      },
+    };
+    const manager = new AgentManager(db, recorder, runtime, { maxTurns: 5, maxBudgetUsd: 1 });
+    const { sessionId } = await manager.start(await runContext(), { prompt: 'x', mode: 'execute', model: 'default' });
+    await waitIdle(sessionId);
+    expect(order).toEqual(['ensure', 'recycle', 'claude', 'recycle']);
+  });
+
+  it('Claude does not start when they cannot be ended', async () => {
+    let started = false;
+    const runtime: WorkspaceRuntime = { ...localRuntime, recycle: async () => { throw new Error('no answer from the container'); } };
+    const recorder: AgentDriver = {
+      async *run() {
+        started = true;
+      },
+    };
+    const manager = new AgentManager(db, recorder, runtime, { maxTurns: 5, maxBudgetUsd: 1 });
+    const { sessionId } = await manager.start(await runContext(), { prompt: 'x', mode: 'execute', model: 'default' });
+    const evs = await waitIdle(sessionId);
+    expect(started).toBe(false);
+    expect(evs.find((e) => e.kind === 'error')?.data.message).toBe('no answer from the container');
+  });
+});
+
+describe('long tool output', () => {
+  it('is shortened after secrets are removed, so a secret across the cut does not survive in part', async () => {
+    const secret = 'sk-test-0123456789abcdefghijklmnopqrstuvwxyz';
+    const long: AgentDriver = {
+      async *run() {
+        yield { kind: 'tool_result', toolUseId: 't1', isError: false, output: `${'x'.repeat(19_990)}${secret}${'y'.repeat(500)}` };
+      },
+    };
+    const manager = new AgentManager(db, long, localRuntime, { maxTurns: 5, maxBudgetUsd: 1 });
+    const ctx = { ...(await runContext()), appSecrets: [secret] };
+    const { sessionId } = await manager.start(ctx, { prompt: 'x', mode: 'execute', model: 'default' });
+    const output = String((await waitIdle(sessionId)).find((e) => e.kind === 'tool_result')?.data.output);
+    expect(output).not.toContain('sk-test');
+    expect(output).toMatch(/more characters\)$/);
+    expect(output.length).toBeLessThan(20_100);
+  });
+});
+
 describe('disk guard', () => {
   it('refuses a run in a workspace over WORKSPACE_MAX_GB, with a clear message', async () => {
     const paths = workspacePaths(workspacesDir, wsId);
     await writeFile(path.join(paths.repo, 'big.bin'), Buffer.alloc(64 * 1024));
     const manager = new AgentManager(db, driver, localRuntime, { maxTurns: 5, maxBudgetUsd: 1, maxWorkspaceGb: 32 / (1024 * 1024) }); // 32 KB
-    const ctx: RunContext = {
-      orgId, userId: devUserId, workspaceId: wsId, repoDir: paths.repo, homeDir: paths.home, dirs: paths,
-      clientId: '00000000-0000-0000-0000-000000000000', applicationId: appId, environmentId: devEnvId,
-      environmentKind: 'development', protected: false,
-      labels: { client: 'c', application: 'a', environment: 'e', branch: 'b' },
-      authEnv: {}, authMode: 'api_key', appEnv: {}, appSecrets: [], network: { mode: 'restricted', hosts: [] },
-    };
-    ctx.clientId = (await db.system((q) => q.query<{ client_id: string }>('SELECT client_id FROM applications WHERE id = $1', [appId])))[0]!.client_id;
-    await expect(manager.start(ctx, { prompt: 'x', mode: 'plan', model: 'default' })).rejects.toMatchObject({
+    await expect(manager.start(await runContext(), { prompt: 'x', mode: 'plan', model: 'default' })).rejects.toMatchObject({
       statusCode: 507,
       message: expect.stringMatching(/more than .* GB of disk/),
     });
@@ -462,6 +555,19 @@ describe('team activity', () => {
     );
     expect(views).toHaveLength(2);
     expect(views.every((v) => v.actor_id !== devUserId)).toBe(true);
+  });
+
+  it('keeps the events in order when their ids get a digit longer', async () => {
+    await db.system((q) => q.query("SELECT setval(pg_get_serial_sequence('agent_events', 'id'), 99994)"));
+    script = async function* () {
+      for (let i = 1; i <= 12; i++) yield { kind: 'text', text: `step ${i}` };
+    };
+    const { sessionId } = (await dev.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'count', mode: 'execute' })).json();
+    await waitIdle(sessionId);
+    const { events: shown } = (await dev.get(`/api/agent/sessions/${sessionId}/transcript`)).json() as { events: { id: string; data: { text?: string } }[] };
+    expect(shown[0]!.id).toBe('99995');
+    expect(shown.at(-1)!.id).toBe('100009');
+    expect(shown.flatMap((e) => e.data.text ?? [])).toEqual(Array.from({ length: 12 }, (_, i) => `step ${i + 1}`));
   });
 
   it('stops showing the owner their transcript once their access is revoked (admins still can)', async () => {

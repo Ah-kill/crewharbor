@@ -7,6 +7,9 @@ const apiTarget = process.env.API_TARGET ?? 'http://127.0.0.1:4000';
 
 export default defineConfig({
   plugins: [react()],
+  // One cache per port: two dev servers on one checkout (the app and the Playwright stack) would
+  // otherwise replace each other's pre-bundled files, and the page ends up with two copies of React.
+  cacheDir: `node_modules/.vite/port-${port}`,
   server: {
     port,
     strictPort: true,

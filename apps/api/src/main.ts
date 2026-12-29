@@ -23,7 +23,7 @@ const { vault, created: vaultCreated } = config.VAULT_KEY
 
 // Outside the project folder by default, so an agent working in a checkout is not
 // sitting next to the platform's own .env and key files.
-const workspacesDir = path.resolve(config.WORKSPACES_DIR ?? path.join(os.homedir(), '.sandcrew', 'workspaces'));
+const workspacesDir = path.resolve(config.WORKSPACES_DIR ?? path.join(os.homedir(), '.crewharbor', 'workspaces'));
 await mkdir(workspacesDir, { recursive: true });
 
 // Claude Code runs in a container per workspace. The image is tagged with the Claude Code

@@ -38,6 +38,42 @@ function dumpsEnvironment(argv: string[]): boolean {
   return false;
 }
 
+/** git's options before the subcommand that take a separate value (`git -C dir status`). */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix']);
+
+/**
+ * What a git command line really runs: the subcommand and its arguments, without the global
+ * options in front. Undefined when the program is not git or there is no subcommand.
+ */
+export function gitCommand(argv: string[]): { sub: string; args: string[]; aliases: boolean } | undefined {
+  const [prog = ''] = argv;
+  // git-push and friends: the same programs, called directly.
+  if (prog.startsWith('git-')) return { sub: prog.slice(4), args: argv.slice(1), aliases: false };
+  if (prog !== 'git') return undefined;
+  let aliases = false;
+  let i = 1;
+  while (i < argv.length && argv[i]!.startsWith('-')) {
+    const takesValue = GIT_VALUE_OPTS.has(argv[i]!);
+    // `-c alias.x=push x` gives a subcommand another name. Also attached: -calias.x=..., --config-env=alias.x=...
+    const value = takesValue ? argv[i + 1] ?? '' : argv[i]!.replace(/^(-c|--config-env=)/, '');
+    if (/^alias\./i.test(value)) aliases = true;
+    i += takesValue ? 2 : 1;
+  }
+  const sub = argv[i];
+  return sub === undefined ? undefined : { sub, args: argv.slice(i + 1), aliases };
+}
+
+/** Git subcommands that are the platform's business, wherever they appear on the command line. */
+function deniedGit(argv: string[]): string | undefined {
+  const git = gitCommand(argv);
+  if (!git) return undefined;
+  if (['push', 'send-pack', 'http-push'].includes(git.sub) || (['subtree', 'lfs'].includes(git.sub) && git.args.includes('push'))) {
+    return 'Pushing is done by the platform after you review the changes';
+  }
+  if (git.aliases || /^(remote|config|credential)(-|$)/.test(git.sub)) return 'Git remotes and configuration are managed by the platform';
+  return undefined;
+}
+
 /** Allowed only after the developer approves in the chat. */
 const NEEDS_APPROVAL: [RegExp, string][] = [
   [/\brm\s+(-[a-z]*r[a-z]*\s+|-[a-z]*f[a-z]*\s+)+/i, 'Recursive or forced delete'],
@@ -61,6 +97,26 @@ const PATH_TOOLS: Record<string, string[]> = {
   Grep: ['path'],
 };
 
+/** Tools that change files. */
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+/**
+ * Files Claude Code keeps for itself outside the checkout: the plan it writes while planning,
+ * and long command output it saves and reads back. Its own rules decide which of them the
+ * conversation may use; anything they do not cover still arrives at `canUseTool`.
+ */
+export function isClaudeCodeFile(configDir: string, toolName: string, input: Record<string, unknown>): boolean {
+  const field = PATH_TOOLS[toolName]?.[0];
+  const file = field ? input[field] : undefined;
+  if (typeof file !== 'string') return false;
+  const P = configDir.startsWith('/') ? path.posix : path;
+  if (!P.isAbsolute(file)) return false;
+  return (EDIT_TOOLS.has(toolName) ? ['plans'] : ['plans', 'projects']).some((folder) => {
+    const rel = P.relative(P.join(configDir, folder), P.resolve(file));
+    return rel !== '' && !rel.startsWith('..') && !P.isAbsolute(rel);
+  });
+}
+
 function insideRepo(repoRoot: string, p: unknown): boolean {
   if (typeof p !== 'string' || !p) return true; // tool defaults to the working directory
   // Inside the container paths are POSIX (/ws/repo/...); on the host they follow the OS.
@@ -78,6 +134,8 @@ function insideRepo(repoRoot: string, p: unknown): boolean {
 export interface PolicyContext {
   environmentKind?: string;
   protected?: boolean;
+  /** The run only plans: no tool may change files. */
+  planning?: boolean;
 }
 
 const ask = (reason: string): ToolDecision => ({ action: 'ask', reason });
@@ -256,13 +314,20 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
   const analysis = analyzeCommand(command, { dialect });
   const flat = flatten(command);
 
+  let dynamicGit = false;
   for (const c of analysis.commands) {
     const reason = highRisk(c.argv);
     if (reason) return ask(reason);
+    // The patterns below expect the subcommand right after `git`.
+    const git = gitCommand(c.argv);
+    if (!git) continue;
+    const plain = ['git', git.sub, ...git.args].join(' ');
+    for (const [re, why] of NEEDS_APPROVAL) if (re.test(plain)) return ask(why);
+    dynamicGit ||= git.sub.includes('$');
   }
   for (const [re, reason] of HIGH_RISK_TEXT) if (re.test(flat)) return ask(reason);
   for (const [re, reason] of NEEDS_APPROVAL) if (re.test(command) || re.test(flat)) return ask(reason);
-  if (analysis.dynamic) return ask('The command decides at run time what it runs, so the platform cannot check it');
+  if (analysis.dynamic || dynamicGit) return ask('The command decides at run time what it runs, so the platform cannot check it');
 
   // Read-only AWS calls run without approval; anything else, or AWS used in a way the
   // parser did not follow (more mentions than parsed calls), waits for the developer.
@@ -295,6 +360,8 @@ export function decideTool(
 ): ToolDecision {
   if (blockedPath) return { action: 'deny', reason: `Access outside the workspace is not allowed (${blockedPath})` };
 
+  if (ctx.planning && EDIT_TOOLS.has(toolName)) return { action: 'deny', reason: 'This run is planning only, so files cannot be changed' };
+
   const pathFields = PATH_TOOLS[toolName];
   if (pathFields) {
     for (const f of pathFields) {
@@ -303,19 +370,24 @@ export function decideTool(
     return { action: 'allow' };
   }
 
-  if (toolName === 'Bash' || toolName === 'PowerShell') {
+  // Monitor runs a shell command too, and reports its output as it comes.
+  if (toolName === 'Bash' || toolName === 'PowerShell' || (toolName === 'Monitor' && input.command !== undefined)) {
     const command = String(input.command ?? '');
+    const dialect = toolName === 'PowerShell' ? 'powershell' : 'bash';
     // Also checked with quotes and backslashes removed (`git p''ush`), except the
     // environment-dump rule, which would then match words inside quoted text.
     const flat = flatten(command);
     for (const [re, reason] of HARD_DENY) {
       if (re.test(command) || (re !== ENV_DUMP && re.test(flat))) return { action: 'deny', reason };
     }
-    // The same rule on the parsed commands, which sees through quoting such as p'rint'env.
-    if (analyzeCommand(command, { dialect: toolName === 'PowerShell' ? 'powershell' : 'bash' }).commands.some((c) => dumpsEnvironment(c.argv))) {
-      return { action: 'deny', reason: 'Dumping environment variables is not allowed' };
+    // The same rules on the parsed commands, which see through quoting such as p'rint'env and
+    // through options in between such as `git -C dir push`.
+    for (const { argv } of analyzeCommand(command, { dialect }).commands) {
+      if (dumpsEnvironment(argv)) return { action: 'deny', reason: 'Dumping environment variables is not allowed' };
+      const reason = deniedGit(argv);
+      if (reason) return { action: 'deny', reason };
     }
-    return decideCommand(command, ctx, toolName === 'PowerShell' ? 'powershell' : 'bash');
+    return decideCommand(command, ctx, dialect);
   }
 
   // MCP servers are not configured by the platform; refuse anything that slips in.

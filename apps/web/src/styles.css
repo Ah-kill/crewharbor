@@ -241,3 +241,35 @@ a.btn:hover { background: var(--surface-2); text-decoration: none; }
   .budget-meter { border: 1px solid CanvasText; }
   .budget-meter > span { background: Highlight; }
 }
+
+/* agent team (components/AgentTeamCard.tsx): the lead, with the teammates hanging off it */
+.team-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.team-head button { flex: none; }
+.team-empty { margin: 0; max-width: 72ch; }
+.team-note { font-size: 12.5px; }
+.team-title { font-weight: 600; }
+.team-desc { font-size: 13px; overflow-wrap: anywhere; }
+.team-mates { list-style: none; margin: 0; padding: 0 0 0 9px; }
+.team-mate { position: relative; display: flow-root; padding: 12px 0 0 22px; }
+/* A line down from the lead with a branch to each teammate; it ends at the last one. */
+.team-mate::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; border-left: 2px solid var(--border); }
+.team-mate:last-child::before { bottom: auto; height: 23px; }
+.team-mate::after { content: ''; position: absolute; left: 0; top: 22px; width: 14px; border-top: 2px solid var(--border); }
+.team-row { display: grid; grid-template-columns: minmax(0, 1fr) 190px auto; gap: 4px 20px; align-items: start; }
+.team-facts { font-size: 13px; }
+.team-actions { display: flex; align-items: center; gap: 6px; }
+.team-actions .checkbox { margin-right: 6px; }
+.team-mate.off { color: var(--muted); }
+.team-instructions { font-size: 13px; margin-top: 4px; }
+.team-instructions summary { cursor: pointer; color: var(--accent); }
+.team-form { margin-top: 10px; }
+.team-access { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
+.team-access legend { font-size: 13px; font-weight: 500; padding: 0; margin-bottom: 4px; }
+.team-explains { display: block; font-size: 12.5px; }
+.team-model { max-width: 320px; }
+.team-status:empty { margin-top: -16px; } /* stays in the page so changes are announced, without a gap */
+@media (max-width: 760px) {
+  .team-row { grid-template-columns: minmax(0, 1fr); }
+  .team-actions { flex-wrap: wrap; margin-top: 4px; }
+  .team-form input.mono { font-size: 16px; } /* .mono would bring back the zoom on focus */
+}

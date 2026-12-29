@@ -6,17 +6,14 @@ import { HttpError } from '../http/errors.js';
 import { listUserRepos } from '../git/github.js';
 import {
   CREDENTIAL_KINDS, deleteCredential, listGithubTokens, MODEL_ID, normaliseGithubOwner, readAgentSettings, readGithubToken,
-  saveCredential, validateCredential,
+  RETIRED_KIND, saveCredential, validateCredential,
 } from './credentials.js';
 
-const settingsBody = z
-  .object({
-    authMode: z.enum(['api_key', 'subscription']),
-    defaultModel: z.string().regex(MODEL_ID, 'Not a valid model id'),
-  })
-  .partial();
+/** Strict, so the removed `authMode` is refused instead of being ignored while the caller believes it was saved. */
+const settingsBody = z.object({ defaultModel: z.string().regex(MODEL_ID, 'Not a valid model id') }).partial().strict();
 
 const kindParam = z.object({ kind: z.enum(CREDENTIAL_KINDS) });
+const deletableKindParam = z.object({ kind: z.enum([...CREDENTIAL_KINDS, RETIRED_KIND]) });
 /** `owner` (GitHub tokens only): the organization or user the token is for; omitted = default token. */
 const credentialBody = z.object({ value: z.string().min(1).max(4096), owner: z.string().max(39).optional() });
 const ownerQuery = z.object({ owner: z.string().max(39).optional() });
@@ -26,6 +23,7 @@ export async function settingsRoutes(app: FastifyInstance, { db, vault }: RouteD
   /**
    * The caller's agent settings and which credentials are saved (hints only, never values).
    * `credentials.github_token` is the default token; `githubTokens` lists every GitHub token by owner.
+   * `unusedClaudeToken` is true while a Claude subscription token from an older version is still stored.
    */
   app.get('/me/settings', async (req) => {
     const { user } = caller(req);
@@ -41,7 +39,8 @@ export async function settingsRoutes(app: FastifyInstance, { db, vault }: RouteD
           return [k, c ? { saved: true, hint: c.hint, updatedAt: c.updated_at } : { saved: false }];
         }),
       );
-      return { ...settings, credentials, githubTokens: await listGithubTokens(q, user.id) };
+      const unusedClaudeToken = creds.some((r) => r.kind === RETIRED_KIND);
+      return { ...settings, credentials, unusedClaudeToken, githubTokens: await listGithubTokens(q, user.id) };
     });
   });
 
@@ -52,9 +51,9 @@ export async function settingsRoutes(app: FastifyInstance, { db, vault }: RouteD
       const current = await readAgentSettings(q, user.id);
       const next = { ...current, ...body };
       await q.query(
-        `INSERT INTO user_agent_settings (user_id, org_id, auth_mode, default_model) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (user_id) DO UPDATE SET auth_mode = EXCLUDED.auth_mode, default_model = EXCLUDED.default_model, updated_at = now()`,
-        [user.id, user.orgId, next.authMode, next.defaultModel],
+        `INSERT INTO user_agent_settings (user_id, org_id, default_model) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET default_model = EXCLUDED.default_model, updated_at = now()`,
+        [user.id, user.orgId, next.defaultModel],
       );
       await audit(q, { orgId: user.orgId, actorId: user.id, action: 'settings.updated', resourceType: 'user', resourceId: user.id, details: body });
       return next;
@@ -80,7 +79,7 @@ export async function settingsRoutes(app: FastifyInstance, { db, vault }: RouteD
 
   app.delete('/me/credentials/:kind', async (req) => {
     const { user } = caller(req);
-    const { kind } = kindParam.parse(req.params);
+    const { kind } = deletableKindParam.parse(req.params);
     const owner = normaliseGithubOwner(ownerQuery.parse(req.query).owner);
     await db.tenant(user.orgId, async (q) => {
       await deleteCredential(q, user.id, kind, owner);

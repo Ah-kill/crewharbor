@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { api, ApiError, type Me } from './api';
+import { forgetThisDevice } from './push';
 
 /** Signed in, or the password was right and a two-step code is needed for this challenge. */
 export type LoginResult = { done: true } | { done: false; challenge: string };
@@ -48,6 +49,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
+    await forgetThisDevice().catch(() => undefined);
     await api('POST', '/auth/logout').catch(() => undefined);
     setMe(null);
   };

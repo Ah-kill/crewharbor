@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { api, type AgentEventRow, type AgentSession, type ModelOption } from '../../api';
+import { api, type AgentEventRow, type AgentSession, type AgentTeam, type ModelOption } from '../../api';
 import { useAction, useResource } from '../../hooks';
+import { clearApprovalNotification } from '../../push';
+import { delegationState, groupTeamwork, nameList, TeammateBlock, teammateTitle } from './teamwork';
 
 interface SessionsResponse {
   sessions: AgentSession[];
@@ -17,23 +19,41 @@ const RUN_POLL_MS = 4000;
 
 const APPROVE_PLAN = 'The plan is approved. Implement it now, then run the relevant tests and summarise the result.';
 
-export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished, onRunningChange }: {
+/** What the page's address asks for: a "Resume" link, or a tapped notification. */
+export interface ChatLink {
+  /** Changes with every navigation, also to the same address again. */
+  key: string;
+  sessionId: string | null;
+  approvalId: string | null;
+}
+
+export function ChatPanel({ wsId, applicationId, link, defaultModel, onRunFinished, onRunningChange, onWaitingChange }: {
   wsId: string;
-  /** Conversation to open first (from a "Resume" link); otherwise the running or most recent one. */
-  initialSessionId?: string | null;
+  /** Whose agent team the names in the conversation come from. */
+  applicationId: string;
+  /** Conversation (and approval) to open; without one, the running or most recent conversation. */
+  link: ChatLink;
   defaultModel: string;
   onRunFinished(): void;
   /** Whether Claude is running in the workspace (anyone's run): file saves wait meanwhile. */
   onRunningChange(running: boolean): void;
+  /** Whether this conversation has an approval that nobody has answered yet. */
+  onWaitingChange(waiting: boolean): void;
 }) {
   const sessions = useResource<SessionsResponse>(`/workspaces/${wsId}/agent/sessions`);
   const models = useResource<{ models: ModelOption[] }>('/models');
+  const team = useResource<AgentTeam>(`/applications/${applicationId}/agents`).data?.agents;
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<AgentEventRow[]>([]);
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState<'plan' | 'execute'>('plan');
   const [model, setModel] = useState(defaultModel);
   const scroller = useRef<HTMLDivElement>(null);
+  /** Whether new content scrolls into view: yes, unless the reader has scrolled back. */
+  const following = useRef(true);
+  const stream = useRef<EventSource>(null);
+  /** Goes up when the live stream has to be opened again. */
+  const [reconnects, setReconnects] = useState(0);
   const finished = useRef(onRunFinished);
   finished.current = onRunFinished;
 
@@ -42,20 +62,47 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
   // Pick the running (or most recent) conversation once, on first load. After that,
   // "no conversation selected" means the developer chose to start a new one.
   const autoPicked = useRef(false);
+  const openedLink = useRef(link.key);
   useEffect(() => {
     if (!autoPicked.current && sessions.data) {
       autoPicked.current = true;
-      const requested = sessions.data.sessions.find((x) => x.id === initialSessionId)?.id;
+      const requested = sessions.data.sessions.find((x) => x.id === link.sessionId)?.id;
       setSessionId(sessions.data.activeSessionId ?? requested ?? sessions.data.sessions[0]?.id ?? null);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions.data]);
+  // Another link while the page is open (a tapped notification): pick again from a fresh list,
+  // the conversation may have been started on another device.
+  useEffect(() => {
+    if (openedLink.current === link.key) return;
+    openedLink.current = link.key;
+    if (!link.sessionId) return;
+    autoPicked.current = false;
+    void sessions.reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [link.key]);
+
+  // A phone that was locked or in another app may have lost the stream for good, and missed the
+  // end of a run: check whenever somebody comes back to the page.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      void sessions.reload();
+      if (stream.current?.readyState === EventSource.CLOSED) setReconnects((n) => n + 1);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsId]);
 
   // Live stream for the selected conversation.
   useEffect(() => {
     setEvents([]);
+    following.current = true;
     if (!sessionId) return;
     const seen = new Set<string>();
     const es = new EventSource(`/api/agent/sessions/${sessionId}/events?after=0`);
+    stream.current = es;
     es.addEventListener('agent', (msg) => {
       const ev = JSON.parse((msg as MessageEvent).data) as AgentEventRow;
       // A reconnect replays the conversation from the start; keep each event once.
@@ -68,12 +115,27 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
     });
     return () => es.close();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, reconnects]);
 
+  // Judged when the reader scrolls, not after new content has arrived: one long report would
+  // otherwise count as having scrolled away.
+  const onScroll = () => {
+    const el = scroller.current;
+    if (el) following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 240;
+  };
+  const linkFocused = useRef<string>(null);
   useEffect(() => {
     const el = scroller.current;
-    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 240) el.scrollTop = el.scrollHeight;
-  }, [events]);
+    if (!el || !following.current) return;
+    el.scrollTop = el.scrollHeight;
+    // Opened for an approval: that is what has to be on the screen, whatever teammates add below it.
+    const card = link.approvalId && el.querySelector<HTMLElement>(`[data-waiting="${CSS.escape(link.approvalId)}"]`);
+    if (!card) return;
+    card.scrollIntoView({ block: 'nearest' });
+    if (linkFocused.current !== link.key) card.focus({ preventScroll: true });
+    linkFocused.current = link.key;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [events, link.key]);
 
   // What this conversation's events say. On its own this can be stale (a run interrupted by a
   // restart never wrote "idle"), so it only counts while the server confirms a run.
@@ -104,10 +166,30 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [running, thisRunning]);
 
-  const pendingApprovals = useMemo(() => {
+  const { pendingApprovals, waiting } = useMemo(() => {
     const decided = new Set(events.filter((e) => e.kind === 'approval_decision').map((e) => e.data.approvalId));
-    return new Set(events.filter((e) => e.kind === 'approval_request' && !decided.has(e.data.approvalId)).map((e) => e.data.approvalId as string));
+    const open = events.filter((e) => e.kind === 'approval_request' && !decided.has(e.data.approvalId));
+    return {
+      pendingApprovals: new Set(open.map((e) => e.data.approvalId as string)),
+      /** Teammates who cannot go on until the developer answers. */
+      waiting: new Set(open.map((e) => e.data.agent as string | undefined).filter((a) => a !== undefined)),
+    };
   }, [events]);
+
+  useEffect(() => onWaitingChange(running && pendingApprovals.size > 0), [running, pendingApprovals, onWaitingChange]);
+
+  const items = useMemo(() => groupTeamwork(events), [events]);
+  const titleOf = (name: string) => teammateTitle(name, team);
+  /** What to say while this conversation's run is going: which teammates are at it, or just Claude. */
+  const workingLine = () => {
+    const titlesIn = (state: 'working' | 'waiting') =>
+      [...new Set(items.filter((i) => i.delegation && delegationState(i.delegation, thisRunning, waiting) === state).map((i) => titleOf(i.delegation!.agent)))];
+    const working = titlesIn('working');
+    if (working.length) return `${nameList(working)} ${working.length === 1 ? 'is' : 'are'} working…`;
+    const stuck = titlesIn('waiting');
+    if (stuck.length) return `${nameList(stuck)} ${stuck.length === 1 ? 'needs' : 'need'} your approval to go on.`;
+    return 'Claude is working…';
+  };
 
   const send = useAction(async (text: string, runMode: 'plan' | 'execute', newConversation = false) => {
     const r = await api<{ sessionId: string }>('POST', `/workspaces/${wsId}/agent/run`, {
@@ -124,7 +206,10 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
     setEvents([]);
     await sessions.reload();
   });
-  const decide = useAction((approvalId: string, allow: boolean) => api('POST', `/workspaces/${wsId}/agent/approvals/${approvalId}`, { allow }));
+  const decide = useAction(async (approvalId: string, allow: boolean) => {
+    await api('POST', `/workspaces/${wsId}/agent/approvals/${approvalId}`, { allow });
+    void clearApprovalNotification(approvalId).catch(() => undefined);
+  });
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
@@ -135,6 +220,13 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
   };
 
   const current = sessions.data?.sessions.find((s) => s.id === sessionId);
+  const teammates = team?.filter((a) => a.enabled) ?? [];
+
+  const renderEvent = (ev: AgentEventRow) => (
+    <EventView key={ev.id} ev={ev} pending={pendingApprovals} busy={decide.pending || send.pending}
+      onDecide={(id, allow) => void decide.run(id, allow)}
+      onApprovePlan={() => void send.run(APPROVE_PLAN, 'execute')} running={running} titleOf={titleOf} />
+  );
 
   return (
     <div className="chat">
@@ -156,31 +248,33 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
         )}
       </div>
 
-      <div className="chat-log" ref={scroller} aria-live="polite">
+      <div className="chat-log" ref={scroller} onScroll={onScroll} aria-live="polite">
         {!sessionId && (
           <div className="chat-intro muted">
             <p><b>Plan</b>: Claude reads the code and proposes a plan without changing anything.</p>
             <p><b>Execute</b>: Claude edits files and runs commands in this workspace. Risky commands wait for your approval, and nothing is pushed until you do it from Changes.</p>
+            {teammates.length > 0 && (
+              <p><b>Team</b>: Claude can hand work to {nameList(teammates.map((a) => a.title))}. Name one if you want them on it.</p>
+            )}
           </div>
         )}
-        {events.map((ev) => (
-          <EventView key={ev.id} ev={ev} pending={pendingApprovals} busy={decide.pending || send.pending}
-            onDecide={(id, allow) => void decide.run(id, allow)}
-            onApprovePlan={() => void send.run(APPROVE_PLAN, 'execute')} running={running} />
-        ))}
+        {items.map(({ ev, delegation }) => (delegation ? (
+          <TeammateBlock key={ev.id} delegation={delegation} title={titleOf(delegation.agent)}
+            state={delegationState(delegation, thisRunning, waiting)} renderStep={renderEvent} renderText={(text) => <RichText text={text} />} />
+        ) : renderEvent(ev)))}
         {running && (
           <div className="chat-working">
             <span className="spinner" aria-hidden />{' '}
             {othersRunning
               ? `Claude is working for ${runningBy!.name}…`
               : thisRunning || !sessionId
-                ? 'Claude is working…'
+                ? workingLine()
                 : 'Claude is working in another conversation…'}
           </div>
         )}
       </div>
 
-      <form className="chat-input" onSubmit={submit}>
+      <form className={`chat-input${running ? ' running' : ''}`} onSubmit={submit}>
         <textarea
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
@@ -198,7 +292,7 @@ export function ChatPanel({ wsId, initialSessionId, defaultModel, onRunFinished,
             {!models.data?.models.some((m) => m.id === model) && <option value={model}>{model}</option>}
             {models.data?.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
-          <span style={{ flex: 1 }} />
+          <span className="chat-gap" />
           {sessionId && !running && (
             <button type="button" className="small" onClick={() => { setSessionId(null); setEvents([]); }}>New</button>
           )}
@@ -248,13 +342,15 @@ function RichText({ text }: { text: string }) {
   );
 }
 
-function EventView({ ev, pending, busy, onDecide, onApprovePlan, running }: {
+function EventView({ ev, pending, busy, onDecide, onApprovePlan, running, titleOf }: {
   ev: AgentEventRow;
   pending: Set<string>;
   busy: boolean;
   running: boolean;
   onDecide(id: string, allow: boolean): void;
   onApprovePlan(): void;
+  /** A teammate's title from its name. */
+  titleOf(name: string): string;
 }) {
   const d = ev.data;
   switch (ev.kind) {
@@ -295,11 +391,11 @@ function EventView({ ev, pending, busy, onDecide, onApprovePlan, running }: {
     case 'approval_request': {
       const open = pending.has(d.approvalId);
       return (
-        <div className="msg approval">
-          <div className="msg-meta">Approval needed: {d.reason}</div>
+        <div className={`msg approval${open ? ' open' : ''}`} data-waiting={open ? d.approvalId : undefined} tabIndex={open ? -1 : undefined}>
+          <div className="msg-meta">{d.agent ? `${titleOf(d.agent)} ${open ? 'needs your' : 'asked for'} approval: ` : 'Approval needed: '}{d.reason}</div>
           <pre className="code-block">{d.tool === 'Bash' || d.tool === 'PowerShell' ? d.input?.command : JSON.stringify(d.input, null, 2)}</pre>
           {open && (
-            <div className="form-row">
+            <div className="form-row approval-answer">
               <button className="primary" disabled={busy} onClick={() => onDecide(d.approvalId, true)}>Allow</button>
               <button className="danger" disabled={busy} onClick={() => onDecide(d.approvalId, false)}>Reject</button>
             </div>
@@ -310,7 +406,7 @@ function EventView({ ev, pending, busy, onDecide, onApprovePlan, running }: {
     case 'approval_decision':
       return <div className="note">{d.allow ? 'Allowed' : 'Rejected'}</div>;
     case 'policy_denied':
-      return <div className="note warn">Blocked: {d.reason} <code>{toolSummary(d.tool, d.input ?? {})}</code></div>;
+      return <div className="note warn">{d.agent ? `Blocked for ${titleOf(d.agent)}: ` : 'Blocked: '}{d.reason} <code>{toolSummary(d.tool, d.input ?? {})}</code></div>;
     case 'result':
       return (
         <div className={`note${d.isError ? ' warn' : ''}`}>
