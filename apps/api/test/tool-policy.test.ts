@@ -463,13 +463,17 @@ describe('planning runs and files of Claude Code itself', () => {
       'ls | xargs -e touch cat', 'ls | xargs --unknown cat', 'timeout --unknown 5 cat a.ts', 'nice --unknown cat a.ts',
       // The option's value can turn into more words, the program among them.
       'ls | xargs -n {1,touch} cat', 'ls | xargs -n $N cat', 'timeout {5,touch} cat', 'timeout $T cat a.ts', 'timeout -k [15] 5 cat a.ts',
+      // Outside the plain shell that is allowed here, whatever the reader makes of it.
+      "echo $$'\\' ; touch made #'", "echo $(echo $$'\\' ; touch made #')", "echo $\\\n'\\'' ; touch made #'", 'echo "$\\\n(touch made)"', 'ls \\\n src',
+      'ls ${X}', 'ls $[1]', 'ls "${X:=a}"', 'ls $1', "ls $'a'", 'ls $"a"', 'ls `x`', '(ls)', 'ls src # list', 'ls\r', 'ls \u00a0src', "ls 'a", 'ls "a',
+      'ls | xargs --process-slot-var=PATH cat', 'time -p touch made', 'coproc cat a.ts',
       // Files written by a redirection.
-      'echo hi >& made', 'echo hi >&  made', 'echo hi > 5', 'cat <> made',
+      'echo hi >& made', 'echo hi >&  made', 'echo hi > 5', 'cat <> made', 'echo hi >\\&1', "echo hi > '&1'", 'echo hi &>\\&5', 'uniq - made', 'uniq a.ts -', 'uniq -c - made',
       // Options that name a config file with further options, or write files.
       'grep ---evil.cfg x src', 'grep --unknown-option x src', 'grep -Q x', 'tree -R -H . -L 1',
     ]) expect(planning(command), command).toBe('ask');
     for (const command of [
-      "echo $'a\\tb'", "echo 'it'\\''s'", 'ls src 2>&1', 'ls src >&2', 'ls src > /dev/null 2>&1', 'cat < a.ts',
+      "echo 'it'\\''s'", '# the sources\nls src', 'grep -rn "foo\\.bar(" src', "find src \\( -name '*.ts' -o -name '*.tsx' \\)", 'ls src; ls test && git status || true', 'ls src 2>&1', 'ls src >&2', 'ls src 2>&-', 'ls src > /dev/null 2>&1', 'cat < a.ts',
       'git ls-files | xargs -0 -n 1 cat', 'git ls-files | xargs -I {} cat {}', 'git ls-files | xargs -I% cat %', 'git ls-files | xargs -r0n1 wc -l',
       'git ls-files | xargs --max-args=1 cat', 'git ls-files | xargs -i cat {}', 'timeout -k 5 10 cat a.ts', 'nice -n 5 cat a.ts', 'nice -10 cat a.ts',
       "grep -rnE 'a|b' src --include='*.ts' --exclude-dir=node_modules", 'grep -A3 -B 2 x a.ts', 'grep -rne x src', 'grep --color=never -m1 x a.ts', 'tree -L 2 src',
@@ -481,9 +485,16 @@ describe('planning runs and files of Claude Code itself', () => {
   it('finds the program behind wrapper options in every mode', () => {
     for (const command of [
       'echo x | xargs -i psql echo {}', 'ls | xargs -0I x psql x', 'watch -d psql ls', 'env - psql -c x', 'strace -o ls psql', "echo $'\\'' ; psql -c x #'",
-      'ls | xargs --unknown ls', 'timeout {5,node} ls',
+      'ls | xargs --unknown ls', 'timeout {5,node} ls', 'timeout $LIMIT ls', 'time -p knex migrate:latest', 'time ! knex migrate:latest', 'time -f x knex migrate:latest',
+      'coproc knex migrate:latest', "echo $$'\\' ; knex migrate:latest #'", "echo $\\\n'\\'' ; knex migrate:latest #'", 'echo "$\\\n(knex migrate:latest)"', '-p ls',
+      // What xargs reads decides which program or subcommand runs.
+      'cat a | xargs -I status git status', 'cat a | xargs git', 'cat a | xargs git lfs', 'cat a | xargs -I{} git {} x', 'cat a | xargs npm', 'cat a | xargs terraform',
+      'cat a | xargs --replace=plan terraform plan', "cat a | xargs -I {} sh -c '{}'", 'cat a | xargs sh -c', 'cat a | xargs bash', 'cat a | xargs nice', 'cat a | xargs npx',
+      'cat a | xargs -I ls ls', 'cat a | xargs --process-slot-var=PATH ls',
     ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
-    for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build']) {
+    for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build',
+      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
+      'for f in *.ts; do wc -l "$f"; done', 'echo "pid $$"', 'constructor x']) {
       expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
     }
   });

@@ -297,6 +297,17 @@ const GREP_LONG = new Set([
   'perl-regexp', 'quiet', 'recursive', 'regexp', 'silent', 'text', 'with-filename', 'word-regexp',
 ]);
 
+/**
+ * The part of the shell language in which a command can run without a question while planning and in
+ * protected environments: plain words, quotes, `$NAME`, and `|`, `&`, `;`, `<`, `>`. The shell has many
+ * ways to make text mean something else than it seems. Instead of following them all, whatever is not
+ * in this list asks: `$(..)`, `${..}`, `$'..'`, `$$`, backticks, parentheses, comments, a line that goes on after
+ * a backslash, control characters.
+ */
+const PLAIN_SHELL = /^(?:[\w./:=@%+,^~*?[\]{}!<>|&; \t\n-]|\\[^\n]|\$[A-Za-z_]\w*(?!\w)|'[^']*'|"(?:[^"\\$`]|\\[^\n]|\$[A-Za-z_]\w*(?!\w))*")*$/;
+/** Lines at the start that are empty or only a comment. */
+const LEADING_COMMENTS = /^(?:[ \t]*(?:#[^\n]*)?\n)+/;
+
 function readOnlyProgram(c: ParsedCommand): boolean {
   const [prog = '', ...args] = c.argv;
   if (c.envPrefix || c.indirect) return false;
@@ -333,7 +344,7 @@ function readOnlyProgram(c: ParsedCommand): boolean {
       return !args.some((a) => /^-[a-zA-Z]*s/.test(a) || isLong(a, 'set'));
     case 'uniq':
       // uniq INPUT OUTPUT writes the second file.
-      return !c.globArgs && args.filter((a) => !a.startsWith('-')).length <= 1;
+      return !c.globArgs && args.filter((a) => a === '-' || !a.startsWith('-')).length <= 1;
     case 'sed':
       // Only printing lines by number (`sed -n '10,40p' file`): sed scripts can also write files and run programs.
       return args[0] === '-n' && /^\d+(,(\d+|\$))?p$/.test(args[1] ?? '') && args.slice(2).every((a) => !a.startsWith('-'));
@@ -384,7 +395,7 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
   if (ctx.protected || ctx.environmentKind === 'production' || ctx.planning) {
     // PowerShell runs script blocks given as arguments (`sort { ... }`), so there a name says little.
     const readOnly =
-      dialect === 'bash' && analysis.commands.length > 0 &&
+      dialect === 'bash' && PLAIN_SHELL.test(command.replace(LEADING_COMMENTS, '')) && analysis.commands.length > 0 &&
       !analysis.writes && !analysis.substitution && !analysis.heredoc && !analysis.assigns &&
       analysis.commands.every(readOnlyProgram);
     if (!readOnly) {

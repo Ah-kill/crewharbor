@@ -48,7 +48,7 @@ interface Word {
   text: string;
   /** Contains an unquoted or double-quoted expansion ($VAR, ${..}, $(..), `..`). */
   dynamic: boolean;
-  /** Has an unquoted brace list, or a glob that could match a name starting with `-`. */
+  /** Can become other words: an unquoted `$x` or brace list, or a glob that could match a name starting with `-`. */
   expands?: boolean;
   /** Has an unquoted `*`, `?` or `[`. */
   glob?: boolean;
@@ -68,6 +68,12 @@ interface Scan {
 }
 
 const MAX_DEPTH = 6;
+
+/**
+ * A backslash and a newline, which the shell removes before it reads on: `$\<newline>(x)` is `$(x)`.
+ * Right after a `$` this has no honest use, so there the reader gives up instead of following it.
+ */
+const continues = (s: string, at: number) => s[at] === '\\' && s[at + 1] === '\n';
 
 /** Index of the quote that ends a `$'..'` string whose text starts at `start`; -1 if there is none. */
 function ansiEnd(s: string, start: number): number {
@@ -98,7 +104,12 @@ function matchParen(s: string, start: number): number {
         const end = matchParen(s, i + 2);
         if (end < 0) return -1;
         i = end;
-      }
+      } else if (c === '$' && continues(s, i + 1)) return -1;
+      continue;
+    }
+    if (c === '$' && continues(s, i + 1)) return -1;
+    if (c === '$' && s[i + 1] === '$') {
+      i++;
       continue;
     }
     if (c === '$' && s[i + 1] === "'") {
@@ -125,13 +136,15 @@ function scan(input: string, ps: boolean): Scan {
   let curGlob = false;
   let curBrace = false;
   let inWord = false;
-  let pendingRedirect: 'out' | 'in' | 'herestring' | null = null;
+  /** `copy` is `>&`: the word after it can be another descriptor, which is not a file. */
+  let pendingRedirect: 'out' | 'copy' | 'in' | 'herestring' | null = null;
 
   const endWord = () => {
     if (!inWord) return;
     const w = { text: cur, dynamic: curDynamic, expands: curExpands, glob: curGlob };
     if (pendingRedirect) {
-      if (pendingRedirect === 'out' && !/^(\/dev\/null|&\d+-?|&-)$/.test(w.text)) out.writes = true;
+      if (pendingRedirect === 'out' && w.text !== '/dev/null') out.writes = true;
+      if (pendingRedirect === 'copy' && !/^(\d+-?|-|\/dev\/null)$/.test(w.text)) out.writes = true;
       pendingRedirect = null;
     } else {
       words.push(w);
@@ -145,7 +158,8 @@ function scan(input: string, ps: boolean): Scan {
     if (words.length) out.segments.push({ words });
     words = [];
   };
-  const substitution = (body: string) => {
+  const substitution = (body: string, quoted = false) => {
+    if (!quoted) curExpands = true;
     out.substitution = true;
     out.inner.push(body);
     curDynamic = true;
@@ -212,7 +226,7 @@ function scan(input: string, ps: boolean): Scan {
             j = s.length;
             break;
           }
-          substitution(s.slice(j + 2, end));
+          substitution(s.slice(j + 2, end), true);
           j = end;
           continue;
         }
@@ -223,11 +237,12 @@ function scan(input: string, ps: boolean): Scan {
             j = s.length;
             break;
           }
-          substitution(s.slice(j + 1, end));
+          substitution(s.slice(j + 1, end), true);
           j = end;
           continue;
         }
-        if (d === '$' && /[A-Za-z_{@*#?$!0-9-]/.test(s[j + 1] ?? '')) curDynamic = true;
+        if (!ps && d === '$' && continues(s, j + 1)) out.broken = true;
+        if (d === '$' && /[A-Za-z_{@*#?$!0-9[-]/.test(s[j + 1] ?? '')) curDynamic = true;
         cur += d;
       }
       if (j >= s.length) out.broken = true;
@@ -282,7 +297,10 @@ function scan(input: string, ps: boolean): Scan {
       continue;
     }
     if (c === '$') {
-      if (/[A-Za-z_{@*#?$!0-9["-]/.test(next ?? '')) curDynamic = true; // $".." is an expansion too
+      if (!ps && continues(s, i + 1)) out.broken = true;
+      if (/[A-Za-z_{@*#?$!0-9["-]/.test(next ?? '')) curDynamic = curExpands = true; // $".." is an expansion too
+      // `$$` is one parameter: the second `$` does not start another expansion.
+      if (next === '$') i++;
       cur += c;
       inWord = true;
       continue;
@@ -309,14 +327,9 @@ function scan(input: string, ps: boolean): Scan {
       }
       if (c === '>') {
         if (next === '>' || next === '|') i++;
-        if (s[i + 1] === '&') {
-          // >&2, >&- : descriptor duplication; ">& file" also writes, caught by the word check.
-          i++;
-          while (s[i + 1] === ' ' || s[i + 1] === '\t') i++;
-          cur = '&';
-          inWord = true;
-        }
-        pendingRedirect = 'out';
+        // >&2, >&- : descriptor duplication; ">& file" writes.
+        pendingRedirect = s[i + 1] === '&' ? 'copy' : 'out';
+        if (s[i + 1] === '&') i++;
       } else {
         // `<> file` creates the file when it is not there.
         pendingRedirect = next === '>' ? 'out' : 'in';
@@ -364,7 +377,7 @@ export function programName(word: string): string {
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 /** Shell keywords and grouping words that may precede a command. */
-const PREFIX_WORDS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'time', 'esac', 'in']);
+const PREFIX_WORDS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'esac', 'in']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'busybox']);
 
 /** Options of wrapper programs that take a separate value (`timeout -s KILL 5 cmd`). */
@@ -410,25 +423,45 @@ const TRANSPARENT: Record<string, WrapperOptions> = {
     values: 'InPdLsEa',
     attached: 'iel',
     longFlags: ['null', 'no-run-if-empty', 'verbose', 'interactive', 'exit', 'open-tty', 'show-limits', 'replace', 'eof', 'max-lines'],
-    longValues: ['max-args', 'max-procs', 'delimiter', 'arg-file', 'max-chars', 'process-slot-var'],
+    // Not --process-slot-var: it sets a variable of your choice, PATH for example.
+    longValues: ['max-args', 'max-procs', 'delimiter', 'arg-file', 'max-chars'],
   },
 };
 
-/** How many words an option takes up, its value included; 0 when the option is not known. */
-function optionLength(spec: WrapperOptions, option: string): number {
+/** Reads one option: how many words it takes up, its name and its value. Undefined when it is not known. */
+function readOption(spec: WrapperOptions, option: string, next = ''): { length: number; name: string; value?: string } | undefined {
   if (option.startsWith('--')) {
     const [name = '', value] = option.slice(2).split(/=(.*)/s);
-    if (spec.longFlags?.includes(name)) return 1;
-    if (spec.longValues?.includes(name)) return value === undefined ? 2 : 1;
-    return 0;
+    if (spec.longFlags?.includes(name)) return { length: 1, name, value };
+    if (spec.longValues?.includes(name)) return value === undefined ? { length: 2, name, value: next } : { length: 1, name, value };
+    return undefined;
   }
   for (let k = 1; k < option.length; k++) {
     const letter = option[k]!;
-    if (spec.attached?.includes(letter)) return 1;
-    if (spec.values?.includes(letter)) return k === option.length - 1 ? 2 : 1;
-    if (!spec.flags.includes(letter)) return 0;
+    const rest = option.slice(k + 1);
+    if (spec.attached?.includes(letter)) return { length: 1, name: letter, value: rest };
+    if (spec.values?.includes(letter)) return rest ? { length: 1, name: letter, value: rest } : { length: 2, name: letter, value: next };
+    if (!spec.flags.includes(letter)) return undefined;
   }
-  return 1;
+  return { length: 1, name: option.slice(1) };
+}
+
+/**
+ * Programs where a word of their arguments decides what they do. Fed by xargs, that word can come
+ * from its input. Git is not here: there the subcommand alone tells, see `fedUnclear`.
+ */
+const FED_SUBCOMMANDS = new Set([
+  'aws', 'az', 'gcloud', 'kubectl', 'helm', 'docker', 'podman', 'terraform', 'tofu', 'terragrunt', 'pulumi', 'cdk', 'cdktf', 'sam', 'serverless', 'sls', 'eb',
+  'vercel', 'netlify', 'firebase', 'fly', 'flyctl', 'copilot', 'heroku', 'gh', 'npm', 'pnpm', 'yarn', 'bun', 'make', 'rails', 'rake', 'dotnet',
+  'prisma', 'knex', 'sequelize', 'sequelize-cli', 'typeorm', 'drizzle-kit', 'django-admin', 'manage.py',
+]);
+
+/** Whether what xargs reads can decide what the program does. `replaced` is the text it fills in (`{}`), if any. */
+function fedUnclear(name: string, args: string[], replaced: string | undefined): boolean {
+  if (FED_SUBCOMMANDS.has(name)) return true;
+  if (name !== 'git' && !SHELLS.has(name)) return false;
+  const first = args.find((a) => !a.startsWith('-'));
+  return first === undefined || first === 'lfs' || first === 'subtree' || (!!replaced && args.slice(0, args.indexOf(first) + 1).some((a) => a.includes(replaced)));
 }
 
 const SYSTEM_PATH = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$/;
@@ -473,7 +506,9 @@ function resolve(input: Word[]): Resolved | null {
   let envPrefix = false;
   let dynamic = false;
   let indirect = false;
-  let appended = false;
+  /** Run by xargs, which adds what it reads to the arguments, or fills it in for `replaced`. */
+  let fed = false;
+  let replaced: string | undefined;
   while (i < words.length && PREFIX_WORDS.has(words[i]!.text)) i++;
   while (i < words.length && ASSIGNMENT.test(words[i]!.text)) {
     envPrefix = true;
@@ -484,6 +519,8 @@ function resolve(input: Word[]): Resolved | null {
     // A program name computed at run time ($cmd, $(which psql)) or matched by a glob
     // (/usr/bin/ps?l) cannot be checked.
     if (w.dynamic || /[*?[\]{]/.test(w.text)) dynamic = true;
+    // Nor can one that xargs fills in. A program called `-x` is an option the reader did not follow.
+    if (w.text.startsWith('-') || (replaced && w.text.includes(replaced))) dynamic = true;
     const name = programName(w.text);
     if (/[\\/]/.test(w.text) && !SYSTEM_PATH.test(w.text)) indirect = true;
 
@@ -498,16 +535,19 @@ function resolve(input: Word[]): Resolved | null {
         const opt = words[j]!.text;
         if (/^-[a-z]*c[a-z]*$/i.test(opt) && !opt.startsWith('--')) {
           const body = words[j + 1];
-          if (!body) return { argv: [name], envPrefix, dynamic };
-          return { argv: [name, '-c'], envPrefix, dynamic: dynamic || body.dynamic, inner: body.text };
+          if (!body) return { argv: [name], envPrefix, dynamic: dynamic || fed };
+          return { argv: [name, '-c'], envPrefix, dynamic: dynamic || body.dynamic || (!!replaced && body.text.includes(replaced)), inner: body.text };
         }
         if (opt === '-o' || opt === '+o' || opt === '--rcfile' || opt === '--init-file') j++;
         j++;
       }
-      return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic };
+      const args = words.slice(i + 1).map((x) => x.text);
+      return { argv: [name, ...args], envPrefix, dynamic: dynamic || (fed && fedUnclear(name, args, replaced)) };
     }
+    if (name === 'coproc') return { argv: [name], envPrefix, dynamic: true };
     if (WRAPPERS.has(name)) {
-      if (name === 'xargs') appended = true;
+      const fedHere = fed;
+      if (name === 'xargs') fed = true;
       const spec = Object.hasOwn(TRANSPARENT, name) ? TRANSPARENT[name] : undefined;
       if (!spec) indirect = true;
       const valueOpts = WRAPPER_VALUE_OPTS[name] ?? new Set<string>();
@@ -520,15 +560,25 @@ function resolve(input: Word[]): Resolved | null {
           j++;
           break;
         }
-        if (name === 'env' && ASSIGNMENT.test(t)) {
+        if ((name === 'env' || name === 'time') && ASSIGNMENT.test(t)) {
           envPrefix = true;
           j++;
           continue;
         }
+        // `time` is also a shell keyword, which can be followed by others: `time ! cmd`.
+        if (name === 'time' && PREFIX_WORDS.has(t)) {
+          j++;
+          continue;
+        }
         if (t.startsWith('-') && (t.length > 1 || name === 'env')) {
-          const length = spec ? optionLength(spec, t) : valueOpts.has(t) ? 2 : 1;
-          if (!length) dynamic = true;
-          j += length || 1;
+          if (!spec) {
+            j += valueOpts.has(t) ? 2 : 1;
+            continue;
+          }
+          const option = readOption(spec, t, words[j + 1]?.text);
+          if (!option) dynamic = true;
+          else if (name === 'xargs' && ['I', 'i', 'replace'].includes(option.name)) replaced = option.value || '{}';
+          j += option?.length ?? 1;
           continue;
         }
         if (positional > 0) {
@@ -543,17 +593,17 @@ function resolve(input: Word[]): Resolved | null {
       if (before.some((x) => x.expands || x.glob)) dynamic = true;
       if (before.some((x) => x.dynamic)) indirect = true;
       // npx -y pkg@1.2 -> program "pkg"
-      if (j >= words.length) return { argv: [name], envPrefix, dynamic };
+      if (j >= words.length) return { argv: [name], envPrefix, dynamic: dynamic || fedHere };
       i = j;
       if (name === 'npx' || name === 'bunx' || name === 'pnpx') words = stripVersion(words, i);
       continue;
     }
-    const subs = SUB_WRAPPERS[name];
+    const subs = Object.hasOwn(SUB_WRAPPERS, name) ? SUB_WRAPPERS[name] : undefined;
     if (subs && words[i + 1] && subs.has(words[i + 1]!.text)) {
       indirect = true;
       let j = i + 2;
       while (j < words.length && words[j]!.text.startsWith('-')) j++;
-      if (j >= words.length) return { argv: [name, words[i + 1]!.text], envPrefix, dynamic };
+      if (j >= words.length) return { argv: [name, words[i + 1]!.text], envPrefix, dynamic: dynamic || fed };
       i = j;
       words = stripVersion(words, i);
       continue;
@@ -571,8 +621,8 @@ function resolve(input: Word[]): Resolved | null {
     return {
       argv: [name, ...args.map((x) => x.text)],
       envPrefix,
-      dynamic,
-      unknownArgs: appended || args.some((x) => x.dynamic || x.expands),
+      dynamic: dynamic || (fed && fedUnclear(name, args.map((x) => x.text), replaced)),
+      unknownArgs: fed || args.some((x) => x.dynamic || x.expands),
       globArgs: args.some((x) => x.glob),
       indirect,
     };
