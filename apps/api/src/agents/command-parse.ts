@@ -16,6 +16,18 @@ export interface ParsedCommand {
   envPrefix: boolean;
   /** The program name or a wrapper argument is computed at run time (`$x`, `$(...)`). */
   dynamic: boolean;
+  /**
+   * The program can receive other arguments than the ones in `argv`, options included: the shell
+   * still expands one (`$x`, `{-o,a}`, a glob that could match a file named `-o`), or xargs adds some.
+   */
+  unknownArgs: boolean;
+  /** An argument is a glob, so there can be more of them than in `argv`. */
+  globArgs: boolean;
+  /**
+   * What runs may not be the well-known program of that name: it is started from a path outside the
+   * system folders (`./ls`), or by something that picks or changes the program (`npx ls`, `env ls`).
+   */
+  indirect: boolean;
 }
 
 export interface CommandAnalysis {
@@ -28,12 +40,18 @@ export interface CommandAnalysis {
   dynamic: boolean;
   /** Uses a here-document. */
   heredoc: boolean;
+  /** Sets a variable for the commands after it (`PATH=.; ls`). */
+  assigns: boolean;
 }
 
 interface Word {
   text: string;
   /** Contains an unquoted or double-quoted expansion ($VAR, ${..}, $(..), `..`). */
   dynamic: boolean;
+  /** Has an unquoted brace list, or a glob that could match a name starting with `-`. */
+  expands?: boolean;
+  /** Has an unquoted `*`, `?` or `[`. */
+  glob?: boolean;
 }
 
 interface RawSegment {
@@ -83,12 +101,15 @@ function scan(input: string, ps: boolean): Scan {
   let words: Word[] = [];
   let cur = '';
   let curDynamic = false;
+  let curExpands = false;
+  let curGlob = false;
+  let curBrace = false;
   let inWord = false;
   let pendingRedirect: 'out' | 'in' | 'herestring' | null = null;
 
   const endWord = () => {
     if (!inWord) return;
-    const w = { text: cur, dynamic: curDynamic };
+    const w = { text: cur, dynamic: curDynamic, expands: curExpands, glob: curGlob };
     if (pendingRedirect) {
       if (pendingRedirect === 'out' && !/^(\/dev\/null|&\d*-?|\d)$/.test(w.text)) out.writes = true;
       pendingRedirect = null;
@@ -96,7 +117,7 @@ function scan(input: string, ps: boolean): Scan {
       words.push(w);
     }
     cur = '';
-    curDynamic = false;
+    curDynamic = curExpands = curGlob = curBrace = false;
     inWord = false;
   };
   const endSegment = () => {
@@ -286,6 +307,13 @@ function scan(input: string, ps: boolean): Scan {
       endWord();
       continue;
     }
+    if (c === '*' || c === '?' || c === '[') {
+      curGlob = true;
+      if (cur === '' || cur.startsWith('-')) curExpands = true;
+    }
+    // `{a,b}` and `{1..3}` become several words; `HEAD^{commit}` stays as it is.
+    if (c === '{') curBrace = true;
+    if (curBrace && (c === ',' || (c === '.' && next === '.'))) curExpands = true;
     cur += c;
     inWord = true;
   }
@@ -322,6 +350,10 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   doppler: new Set([]),
 };
 
+/** Wrappers that run exactly the named program, unchanged. xargs does too, but adds arguments. */
+const TRANSPARENT = new Set(['command', 'builtin', 'nice', 'timeout', 'xargs']);
+const SYSTEM_PATH = /^\/(usr\/(local\/)?)?s?bin\/[^/]+$/;
+
 /** Programs that run the program named after their own options. */
 const WRAPPERS = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'timeout', 'stdbuf', 'ionice', 'xargs', 'watch', 'npx', 'bunx', 'pnpx', 'time', 'setsid', 'chronic', 'unbuffer', 'flock', 'caffeinate', 'strace', 'ltrace']);
 
@@ -349,6 +381,9 @@ interface Resolved {
   argv: string[];
   envPrefix: boolean;
   dynamic: boolean;
+  unknownArgs?: boolean;
+  globArgs?: boolean;
+  indirect?: boolean;
   /** A shell string to read recursively (bash -c '...', eval '...'). */
   inner?: string;
 }
@@ -358,6 +393,8 @@ function resolve(input: Word[]): Resolved | null {
   let i = 0;
   let envPrefix = false;
   let dynamic = false;
+  let indirect = false;
+  let appended = false;
   while (i < words.length && PREFIX_WORDS.has(words[i]!.text)) i++;
   while (i < words.length && ASSIGNMENT.test(words[i]!.text)) {
     envPrefix = true;
@@ -369,6 +406,7 @@ function resolve(input: Word[]): Resolved | null {
     // (/usr/bin/ps?l) cannot be checked.
     if (w.dynamic || /[*?[\]{]/.test(w.text)) dynamic = true;
     const name = programName(w.text);
+    if (/[\\/]/.test(w.text) && !SYSTEM_PATH.test(w.text)) indirect = true;
 
     if (name === 'eval') {
       const rest = words.slice(i + 1);
@@ -390,6 +428,8 @@ function resolve(input: Word[]): Resolved | null {
       return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic };
     }
     if (WRAPPERS.has(name)) {
+      if (name === 'xargs') appended = true;
+      else if (!TRANSPARENT.has(name)) indirect = true;
       const valueOpts = WRAPPER_VALUE_OPTS[name] ?? new Set<string>();
       // timeout DURATION cmd, flock FILE cmd: one positional argument before the program.
       let positional = name === 'timeout' || name === 'flock' ? 1 : 0;
@@ -424,6 +464,7 @@ function resolve(input: Word[]): Resolved | null {
     }
     const subs = SUB_WRAPPERS[name];
     if (subs && words[i + 1] && subs.has(words[i + 1]!.text)) {
+      indirect = true;
       let j = i + 2;
       while (j < words.length && words[j]!.text.startsWith('-')) j++;
       if (j >= words.length) return { argv: [name, words[i + 1]!.text], envPrefix, dynamic };
@@ -436,10 +477,19 @@ function resolve(input: Word[]): Resolved | null {
       const m = words.findIndex((x, k) => k > i && x.text === '-m');
       if (m > 0 && words[m + 1] && words.slice(i + 1, m).every((x) => x.text.startsWith('-'))) {
         i = m + 1;
+        indirect = true;
         continue;
       }
     }
-    return { argv: [name, ...words.slice(i + 1).map((x) => x.text)], envPrefix, dynamic };
+    const args = words.slice(i + 1);
+    return {
+      argv: [name, ...args.map((x) => x.text)],
+      envPrefix,
+      dynamic,
+      unknownArgs: appended || args.some((x) => x.dynamic || x.expands),
+      globArgs: args.some((x) => x.glob),
+      indirect,
+    };
   }
   return words.length > i ? { argv: [programName(words[i]!.text)], envPrefix, dynamic: true } : null;
 }
@@ -461,7 +511,12 @@ export interface AnalyzeOptions {
 }
 
 export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth = 0): CommandAnalysis {
-  const result: CommandAnalysis = { commands: [], writes: false, substitution: false, dynamic: false, heredoc: false };
+  const result: CommandAnalysis = { commands: [], writes: false, substitution: false, dynamic: false, heredoc: false, assigns: false };
+  // Where the reader stopped early (`resolve` leaves the flags out), assume the worst.
+  const add = (r: Resolved) => result.commands.push({
+    argv: r.argv, envPrefix: r.envPrefix, dynamic: r.dynamic,
+    unknownArgs: r.unknownArgs ?? true, globArgs: r.globArgs ?? true, indirect: r.indirect ?? true,
+  });
   if (depth > MAX_DEPTH) {
     result.dynamic = true;
     return result;
@@ -478,13 +533,17 @@ export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth
     result.substitution ||= inner.substitution;
     result.dynamic ||= inner.dynamic;
     result.heredoc ||= inner.heredoc;
+    result.assigns ||= inner.assigns;
   };
 
   for (const body of s.inner) merge(analyzeCommand(body, opts, depth + 1));
   for (const seg of s.segments) {
     const r = resolve(seg.words);
-    if (!r) continue;
-    result.commands.push({ argv: r.argv, envPrefix: r.envPrefix, dynamic: r.dynamic });
+    if (!r) {
+      result.assigns ||= seg.words.some((w) => ASSIGNMENT.test(w.text));
+      continue;
+    }
+    add(r);
     if (r.dynamic) result.dynamic = true;
     if (r.inner !== undefined) merge(analyzeCommand(r.inner, opts, depth + 1));
     // find -exec CMD {} ; runs CMD for each file.
@@ -493,7 +552,7 @@ export function analyzeCommand(command: string, opts: AnalyzeOptions = {}, depth
         if (!/^-(exec|execdir|ok|okdir)$/.test(a)) return;
         const end = r.argv.findIndex((b, n) => n > k && (b === ';' || b === '+'));
         const sub = resolve(r.argv.slice(k + 1, end < 0 ? undefined : end).map((text) => ({ text, dynamic: false })));
-        if (sub) result.commands.push({ argv: sub.argv, envPrefix: sub.envPrefix, dynamic: sub.dynamic });
+        if (sub) add(sub);
       });
     }
   }

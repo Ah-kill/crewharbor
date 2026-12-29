@@ -436,10 +436,38 @@ describe('planning runs and files of Claude Code itself', () => {
     expect(planning('git push').action).toBe('deny');
   });
 
+  it('a read-only name is not enough when something else could run or be written', () => {
+    for (const command of [
+      // The shell turns these words into options or extra files after the check.
+      "X='-i s/a/b/ a.ts'; sed -n 5p $X", 'sort {-oa.ts,b.ts}', 'sort -{o,u} a.ts b.ts', 'sort *', 'uniq src/*', 'uniq src/{a,b}.ts', 'git diff {--output=a.ts,HEAD}',
+      'sort "$X" a.ts', 'find . $X', 'ls | xargs sort', 'echo -oa.ts | xargs sort b.ts', 'git ls-files | xargs sed -n 5p',
+      // Another program with the same name.
+      './ls', 'bin/cat a.ts', '/usr/bin/../../ws/repo/ls', 'npx ls', 'npm exec cat', 'python3 -m jq', 'poetry run cat a.ts', 'PATH=.; ls', 'PATH=. ls', 'env ls',
+      // Shortened options, and options that write files or run programs.
+      'sort --outp=a.ts b.ts', 'sort --o a.ts b.ts', 'date --se=2020-01-01', 'git diff --outpu=a.ts', 'file --comp a', 'rg --hostname-bin=./x --hyperlink-format=default y',
+      "grep --filter='*:./x' y src", 'grep --pager=./x y src', 'grep --save-config=a.ts y', "printf -v 'a[$(id)]' x", "printf -v 'a[1]' x", "test -v 'a[1]'",
+      'nohup ls', 'strace -o a.ts ls', '/usr/bin/time -o a.ts ls',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }, undefined, { planning: true }).action, command).toBe('ask');
+      expect(decideTool(repo, 'Bash', { command }, undefined, { environmentKind: 'production' }).action, command).toBe('ask');
+    }
+  });
+
+  it('system commands ask, words that only look like them do not', () => {
+    for (const command of ['format C:', 'format.com /q d:', 'Format-Volume -DriveLetter D', 'Clear-Disk -Number 1', 'diskpart /s x.txt', 'mkfs.ext4 /dev/sda1']) {
+      expect(decideTool(repo, 'PowerShell', { command }).action, command).toBe('ask');
+    }
+    for (const command of ['npm run format', 'cargo fmt', 'git log --format=%h', 'prettier --check format.ts']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+
   it('exploring runs without questions while planning', () => {
     for (const command of [
       'ls -la src', 'cat a.ts | head -50', 'grep -rn "retry" src', "find . -name '*.ts' -not -path './node_modules/*'", 'git log --oneline -5',
       'git diff HEAD~1 --stat', "sed -n '10,40p' src/a.ts", "sed -n '5p' src/a.ts", 'wc -l src/*.ts', 'grep -rn x src 2>/dev/null',
+      'wc -l *.ts', 'cat "$FILE"', 'ls {src,test}', 'git ls-files | xargs wc -l', 'sort src/*.txt', 'git show HEAD^{commit}', '/usr/bin/ls src', 'timeout 5 grep -rn x src',
+      "grep -rn '*' src", 'cat a.ts | sort -u | uniq -c',
     ]) {
       expect(decideTool(repo, 'Bash', { command }, undefined, { planning: true }), command).toEqual({ action: 'allow' });
     }
