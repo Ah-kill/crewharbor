@@ -44,11 +44,13 @@ const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--names
 /**
  * What a git command line really runs: the subcommand and its arguments, without the global
  * options in front. Undefined when the program is not git or there is no subcommand.
+ * `unclear`: the shell still expands a word up to and including the subcommand (`$X`, `{.,push}`,
+ * `pus?`), so git may run something else than what is written here.
  */
-export function gitCommand(argv: string[]): { sub: string; args: string[]; aliases: boolean } | undefined {
+export function gitCommand(argv: string[]): { sub: string; args: string[]; aliases: boolean; unclear: boolean } | undefined {
   const [prog = ''] = argv;
   // git-push and friends: the same programs, called directly.
-  if (prog.startsWith('git-')) return { sub: prog.slice(4), args: argv.slice(1), aliases: false };
+  if (prog.startsWith('git-')) return { sub: prog.slice(4), args: argv.slice(1), aliases: false, unclear: false };
   if (prog !== 'git') return undefined;
   let aliases = false;
   let i = 1;
@@ -60,7 +62,9 @@ export function gitCommand(argv: string[]): { sub: string; args: string[]; alias
     i += takesValue ? 2 : 1;
   }
   const sub = argv[i];
-  return sub === undefined ? undefined : { sub, args: argv.slice(i + 1), aliases };
+  if (sub === undefined) return undefined;
+  const unclear = !/^[a-z][a-z0-9-]*$/i.test(sub) || argv.slice(1, i).some((a) => /[$`{*?[]/.test(a));
+  return { sub, args: argv.slice(i + 1), aliases, unclear };
 }
 
 /** Git subcommands that are the platform's business, wherever they appear on the command line. */
@@ -84,7 +88,7 @@ const NEEDS_APPROVAL: [RegExp, string][] = [
   [/\bterraform\s+(apply|destroy|import)\b/i, 'Infrastructure change'],
   [/\b(az|gcloud)\s/i, 'Cloud CLI command'],
   [/\b(drop|truncate)\s+(table|database|schema)\b/i, 'Destructive database statement'],
-  [/\b(shutdown|reboot|mkfs|format)\b/i, 'System command'],
+  [/\b(shutdown|reboot|mkfs)\b|\bformat\s+[a-z]:/i, 'System command'],
 ];
 
 const PATH_TOOLS: Record<string, string[]> = {
@@ -134,7 +138,7 @@ function insideRepo(repoRoot: string, p: unknown): boolean {
 export interface PolicyContext {
   environmentKind?: string;
   protected?: boolean;
-  /** The run only plans: no tool may change files. */
+  /** The run only plans: no tool may change files, and only read-only commands run without approval. */
   planning?: boolean;
 }
 
@@ -261,7 +265,7 @@ export function classifyAws(argv: string[]): AwsClass {
   return read ? { read: true } : { read: false, reason: `AWS CLI command that is not read-only (aws ${svc} ${op})`, highRisk: false };
 }
 
-// ---- Read-only allowlist for protected environments ---------------------------------
+// ---- Read-only allowlist for planning and protected environments --------------------
 
 const READ_ONLY = new Set([
   'ls', 'cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'pwd', 'echo', 'printf', 'which', 'file', 'stat', 'du', 'df',
@@ -294,6 +298,9 @@ function readOnlyProgram(argv: string[]): boolean {
     case 'uniq':
       // uniq INPUT OUTPUT writes the second file.
       return args.filter((a) => !a.startsWith('-')).length <= 1;
+    case 'sed':
+      // Only printing lines by number (`sed -n '10,40p' file`): sed scripts can also write files and run programs.
+      return args[0] === '-n' && /^\d+(,(\d+|\$))?p$/.test(args[1] ?? '') && args.slice(2).every((a) => !a.startsWith('-'));
     case 'find':
       return !args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a));
     case 'aws':
@@ -308,7 +315,7 @@ function readOnlyProgram(argv: string[]): boolean {
 /**
  * Decides a shell command. Order: hard denials are checked by the caller; then high-risk
  * programs (approval everywhere), the destructive patterns, commands that compute what they
- * run, the AWS CLI, and finally, in protected environments, the read-only allowlist.
+ * run, the AWS CLI, and finally, while planning and in protected environments, the read-only allowlist.
  */
 export function decideCommand(command: string, ctx: PolicyContext = {}, dialect: 'bash' | 'powershell' = 'bash'): ToolDecision {
   const analysis = analyzeCommand(command, { dialect });
@@ -323,7 +330,7 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
     if (!git) continue;
     const plain = ['git', git.sub, ...git.args].join(' ');
     for (const [re, why] of NEEDS_APPROVAL) if (re.test(plain)) return ask(why);
-    dynamicGit ||= git.sub.includes('$');
+    dynamicGit ||= git.unclear;
   }
   for (const [re, reason] of HIGH_RISK_TEXT) if (re.test(flat)) return ask(reason);
   for (const [re, reason] of NEEDS_APPROVAL) if (re.test(command) || re.test(flat)) return ask(reason);
@@ -338,12 +345,13 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
   }
   if ((flat.match(/\baws\s/gi)?.length ?? 0) > awsCalls.length) return ask('Cloud CLI command');
 
-  if (ctx.protected || ctx.environmentKind === 'production') {
+  if (ctx.protected || ctx.environmentKind === 'production' || ctx.planning) {
     const readOnly =
       analysis.commands.length > 0 &&
       !analysis.writes && !analysis.substitution && !analysis.heredoc &&
       analysis.commands.every((c) => !c.envPrefix && readOnlyProgram(c.argv));
     if (!readOnly) {
+      if (ctx.planning) return ask('Planning: this command may change something. Only read-only commands run without approval until you approve a plan');
       const where = ctx.environmentKind === 'production' ? 'Production environment' : 'Protected environment';
       return ask(`${where}: only read-only commands (ls, cat, grep, git status/diff/log, read-only AWS) run without approval; tests run the repository's code, so they ask too`);
     }

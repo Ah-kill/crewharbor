@@ -285,6 +285,9 @@ is refused after 15 minutes. **Stop** ends a run at any time.
 
 Pushing to GitHub is something only **you** do, from the Changes tab, with your own token.
 
+In **Plan** mode the file tools are read-only, and any command that is not on a short read-only list (`ls`, `cat`,
+`grep`, `git log` and the like) waits for your approval.
+
 The refusals are pattern-based. They stop mistakes and the common ways to do these things, not every possible
 way. What limits the damage of anything that gets past them is the container and the network rules.
 

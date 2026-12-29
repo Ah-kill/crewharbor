@@ -251,7 +251,7 @@ export function ChatPanel({ wsId, applicationId, link, defaultModel, onRunFinish
       <div className="chat-log" ref={scroller} onScroll={onScroll} aria-live="polite">
         {!sessionId && (
           <div className="chat-intro muted">
-            <p><b>Plan</b>: Claude reads the code and proposes a plan without changing anything.</p>
+            <p><b>Plan</b>: Claude reads the code and proposes a plan. It changes nothing without asking you.</p>
             <p><b>Execute</b>: Claude edits files and runs commands in this workspace. Risky commands wait for your approval, and nothing is pushed until you do it from Changes.</p>
             {teammates.length > 0 && (
               <p><b>Team</b>: Claude can hand work to {nameList(teammates.map((a) => a.title))}. Name one if you want them on it.</p>

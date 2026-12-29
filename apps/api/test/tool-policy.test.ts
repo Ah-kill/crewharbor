@@ -404,7 +404,47 @@ describe('git: the subcommand decides, wherever it is on the command line', () =
   });
 });
 
+describe('git written so that the shell decides the subcommand', () => {
+  it('waits for the developer', () => {
+    for (const command of [
+      'git {push,origin} main', 'git -C {.,push} origin main', "D='. push'; git -C $D origin main", 'git pus? origin main',
+      'git p[u]sh origin main', 'git $SUB origin main', 'git --git-dir=$G status', '{git,push} origin main',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).not.toBe('allow');
+    }
+  });
+
+  it('leaves special characters after the subcommand alone', () => {
+    for (const command of ["git log --format='%h $x' -5", 'git show HEAD^{commit}', "git ls-files '*.ts'", 'git diff HEAD~1 -- src/[a-c].ts', 'git -C packages/api status']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+});
+
 describe('planning runs and files of Claude Code itself', () => {
+  it('shell commands that could change something wait for the developer while planning', () => {
+    const planning = (command: string, tool = 'Bash') => decideTool(repo, tool, { command }, undefined, { planning: true });
+    for (const command of [
+      'echo x > src/a.ts', 'touch a.ts', 'cp a.ts b.ts', 'sed -i s/a/b/ a.ts', "sed -n 'w out.txt' a.ts", "sed -n '1e touch x' a.ts",
+      'tee a.ts < b.ts', 'node -e "1"', 'npm test', 'git stash', 'git checkout main', 'python3 fix.py', 'find . -name x -delete',
+    ]) {
+      expect(planning(command), command).toMatchObject({ action: 'ask' });
+    }
+    expect(planning('touch a.ts')).toMatchObject({ reason: expect.stringMatching(/^Planning:/) });
+    expect(planning('touch a.ts', 'Monitor').action).toBe('ask');
+    expect(planning('Set-Content a.ts x', 'PowerShell').action).toBe('ask');
+    expect(planning('git push').action).toBe('deny');
+  });
+
+  it('exploring runs without questions while planning', () => {
+    for (const command of [
+      'ls -la src', 'cat a.ts | head -50', 'grep -rn "retry" src', "find . -name '*.ts' -not -path './node_modules/*'", 'git log --oneline -5',
+      'git diff HEAD~1 --stat', "sed -n '10,40p' src/a.ts", "sed -n '5p' src/a.ts", 'wc -l src/*.ts', 'grep -rn x src 2>/dev/null',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }, undefined, { planning: true }), command).toEqual({ action: 'allow' });
+    }
+  });
+
   it('no tool changes files while planning', () => {
     for (const tool of ['Write', 'Edit', 'MultiEdit']) {
       expect(decideTool(repo, tool, { file_path: 'a.ts' }, undefined, { planning: true })).toMatchObject({ action: 'deny', reason: expect.stringMatching(/planning/) });
