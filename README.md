@@ -92,7 +92,7 @@ Then, in the app:
 4. Open a workspace and describe a change. The first one takes a few minutes while the container image builds.
 
 **On a server or AWS:** [docs/03-deployment.md](docs/03-deployment.md) has an install script for Ubuntu and Debian,
-a CloudFormation template, HTTPS, private access through Tailscale, and backups.
+a CloudFormation template (not tried on a real AWS account yet), HTTPS, private access through Tailscale, and backups.
 
 ## What keeps it safe
 

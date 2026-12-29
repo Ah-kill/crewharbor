@@ -1,7 +1,7 @@
 # DRAFT: not yet deployed or tested in a real AWS account. Review before sending to a client.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Read-only cross-account role for Sandcrew. Lets the platform
+  Read-only cross-account role for Crewharbor. Lets the platform
   see infrastructure metadata and read CloudWatch logs. It cannot change
   anything, read secret values, read S3 object contents or read database items.
 
@@ -9,7 +9,7 @@ Parameters:
   PlatformAccountId:
     Type: String
     AllowedPattern: '^\d{12}$'
-    Description: AWS account ID of Sandcrew (we send this to you).
+    Description: AWS account ID of Crewharbor (we send this to you).
   ExternalId:
     Type: String
     MinLength: 16
@@ -17,19 +17,35 @@ Parameters:
     Description: Shared secret we generate per client, prevents confused-deputy misuse.
   RoleName:
     Type: String
-    Default: SandcrewReadOnly
+    Default: CrewharborReadOnly
   MaxSessionHours:
     Type: Number
     Default: 1
-    MinValue: 1
-    MaxValue: 12
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Longest session in hours the platform may ask for.
+
+# IAM wants the session length in seconds and CloudFormation cannot multiply.
+Mappings:
+  SessionSeconds:
+    '1': { Value: 3600 }
+    '2': { Value: 7200 }
+    '3': { Value: 10800 }
+    '4': { Value: 14400 }
+    '5': { Value: 18000 }
+    '6': { Value: 21600 }
+    '7': { Value: 25200 }
+    '8': { Value: 28800 }
+    '9': { Value: 32400 }
+    '10': { Value: 36000 }
+    '11': { Value: 39600 }
+    '12': { Value: 43200 }
 
 Resources:
   PlatformReadOnlyRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref RoleName
-      MaxSessionDuration: !Ref MaxSessionHours
+      MaxSessionDuration: !FindInMap [SessionSeconds, !Ref MaxSessionHours, Value]
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
