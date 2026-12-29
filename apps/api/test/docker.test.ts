@@ -4,9 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ClaudeSdkDriver, type AgentEvent } from '../src/agents/driver.js';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { mapSdkMessage, sdkOptions, type AgentEvent } from '../src/agents/driver.js';
+import { STANDARD_TEAM } from '../src/agents/team.js';
 import { readSdkPackage } from '../src/agents/version.js';
 import { runGit } from '../src/git/git.js';
+import { hostContainerUser } from '../src/workspaces/container-user.js';
 import { defaultImage, DockerRuntime, separateGitDir, type WorkspaceDirs } from '../src/workspaces/runtime.js';
 import { registerTerminalCounter } from '../src/workspaces/terminal-registry.js';
 
@@ -59,7 +62,10 @@ describe.skipIf(!dockerUp)('Docker workspace runtime', () => {
   });
 
   it('runs as an unprivileged user with no capabilities', async () => {
-    expect((await exec(name, 'id -u')).out).toBe('1000');
+    const { uid } = hostContainerUser();
+    expect(uid).not.toBe(0);
+    expect((await exec(name, 'id -u')).out).toBe(String(uid));
+    expect((await exec(name, 'whoami')).code).toBe(0); // the uid has a name, which several tools need
     expect((await exec(name, "grep CapEff /proc/self/status | awk '{print $2}'")).out).toBe('0000000000000000');
     expect((await exec(name, 'touch /usr/local/x')).code).not.toBe(0); // read-only root filesystem
   });
@@ -131,6 +137,10 @@ describe.skipIf(!dockerUp)('Docker workspace runtime', () => {
     real.kill();
   }, 60_000);
 
+  it('says so when leftover processes cannot be ended', async () => {
+    await expect(runtime.recycle('no-such-workspace')).rejects.toThrow(/Could not end the processes/);
+  }, 60_000);
+
   describe('network policy', () => {
     const code = (url: string, extra = '') => exec(name, `curl -sS ${extra} -o /dev/null -m 20 -w '%{http_code}' ${url}`);
 
@@ -166,15 +176,18 @@ describe.skipIf(!dockerUp)('Docker workspace runtime', () => {
     }, 180_000);
   });
 
-  it('runs Claude Code itself inside the container', async () => {
+  it('runs Claude Code itself inside the container, with the team', async () => {
     const events: AgentEvent[] = [];
+    let agents: string[] | undefined;
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), 120_000);
     try {
-      for await (const ev of new ClaudeSdkDriver().run({
+      // The options of a real run. Read directly from the SDK, because the list of agents
+      // Claude Code accepted is only in its first message, not in the platform's events.
+      const options = sdkOptions({
         prompt: 'Say hi',
         cwd: dirs.repo,
-        env: { ANTHROPIC_API_KEY: `sk-ant-api03-${'x'.repeat(90)}`, CLAUDE_AGENT_SDK_CLIENT_APP: 'engineering-platform-test' },
+        env: { ANTHROPIC_API_KEY: `sk-ant-api03-${'x'.repeat(90)}`, CLAUDE_AGENT_SDK_CLIENT_APP: 'crewharbor-test' },
         model: 'haiku',
         mode: 'plan',
         abortController,
@@ -182,8 +195,14 @@ describe.skipIf(!dockerUp)('Docker workspace runtime', () => {
         appendSystemPrompt: 'test',
         maxTurns: 1,
         maxBudgetUsd: 0.01,
+        agents: [...STANDARD_TEAM],
+        beforeTool: async () => ({ action: 'allow' }),
         spawnClaudeCodeProcess: (o) => runtime.spawnClaude(dirs.id, o),
-      })) events.push(ev);
+      });
+      for await (const msg of query({ prompt: 'Say hi', options })) {
+        if (msg.type === 'system' && msg.subtype === 'init') agents = msg.agents;
+        events.push(...mapSdkMessage(msg));
+      }
     } catch {
       // The SDK throws after the error result; the events are what matter.
     } finally {
@@ -191,6 +210,8 @@ describe.skipIf(!dockerUp)('Docker workspace runtime', () => {
     }
     const session = events.find((e) => e.kind === 'session');
     expect(session).toBeTruthy();
+    expect(agents).toEqual(expect.arrayContaining(STANDARD_TEAM.map((m) => m.name)));
+    expect(agents).toContain('qa');
     // The fake key reached Claude Code inside the container and was rejected by Anthropic.
     expect(JSON.stringify(events)).toMatch(/Invalid API key/i);
   }, 180_000);

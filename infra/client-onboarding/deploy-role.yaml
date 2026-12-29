@@ -25,7 +25,7 @@
 # session policy preset; a session policy can only remove permissions, never add any.
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  DRAFT deploy role for the engineering platform: deploys Lambda functions and
+  DRAFT deploy role for Crewharbor: deploys Lambda functions and
   CloudFormation stacks with a given name prefix, through a client-owned
   CloudFormation execution role. Cannot delete stacks or read secret values.
 
@@ -33,7 +33,7 @@ Parameters:
   PlatformAccountId:
     Type: String
     AllowedPattern: '^\d{12}$'
-    Description: AWS account ID of the engineering platform (we send this to you).
+    Description: AWS account ID of Crewharbor (we send this to you).
   ExternalId:
     Type: String
     MinLength: 16
@@ -41,12 +41,12 @@ Parameters:
     Description: Shared secret we generate per client, prevents confused-deputy misuse.
   RoleName:
     Type: String
-    Default: EngineeringPlatformDeploy
+    Default: CrewharborDeploy
   MaxSessionHours:
     Type: Number
     Default: 1
-    MinValue: 1
-    MaxValue: 12
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    Description: Longest session in hours the platform may ask for.
   ResourcePrefix:
     Type: String
     AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9-]{1,40}$'
@@ -64,6 +64,22 @@ Parameters:
     Default: ''
     Description: Optional managed policy ARN to use as this role's permissions boundary.
 
+# IAM wants the session length in seconds and CloudFormation cannot multiply.
+Mappings:
+  SessionSeconds:
+    '1': { Value: 3600 }
+    '2': { Value: 7200 }
+    '3': { Value: 10800 }
+    '4': { Value: 14400 }
+    '5': { Value: 18000 }
+    '6': { Value: 21600 }
+    '7': { Value: 25200 }
+    '8': { Value: 28800 }
+    '9': { Value: 32400 }
+    '10': { Value: 36000 }
+    '11': { Value: 39600 }
+    '12': { Value: 43200 }
+
 Conditions:
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
 
@@ -72,7 +88,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref RoleName
-      MaxSessionDuration: !Ref MaxSessionHours
+      MaxSessionDuration: !FindInMap [SessionSeconds, !Ref MaxSessionHours, Value]
       PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'

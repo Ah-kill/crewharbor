@@ -28,7 +28,7 @@ import { getStsClient, stsError, type StsClient } from './sts.js';
 const envParam = z.object({ id: z.string().uuid() });
 const putBody = z
   .object({
-    roleArn: z.string().trim().regex(ROLE_ARN_RE, 'Not an IAM role ARN, e.g. arn:aws:iam::123456789012:role/EngineeringPlatformReadOnly'),
+    roleArn: z.string().trim().regex(ROLE_ARN_RE, 'Not an IAM role ARN, e.g. arn:aws:iam::123456789012:role/CrewharborReadOnly'),
     externalId: z.string().trim().regex(EXTERNAL_ID_RE, 'ExternalId must be 2-1224 characters: letters, digits and +=,.@:/-_').optional(),
     region: z.string().trim().regex(REGION_RE, 'Not a valid AWS region, e.g. eu-west-1'),
     sessionSeconds: z.number().int().min(MIN_SESSION_SECONDS).max(MAX_SESSION_SECONDS).default(DEFAULT_SESSION_SECONDS),

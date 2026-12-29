@@ -31,13 +31,13 @@ export function ClientsPage() {
           </p>
         )}
         {clients.data && clients.data.length > 0 && (
-          <table>
-            <thead><tr><th>Name</th><th>Slug</th><th>Description</th></tr></thead>
+          <table className="pick-table">
+            <thead><tr><th>Name</th><th className="phone-hide">Slug</th><th>Description</th></tr></thead>
             <tbody>
               {clients.data.map((c) => (
                 <tr key={c.id}>
                   <td><Link to={`/clients/${c.id}`}>{c.name}</Link></td>
-                  <td className="mono muted">{c.slug}</td>
+                  <td className="mono muted phone-hide">{c.slug}</td>
                   <td className="muted">{c.description}</td>
                 </tr>
               ))}

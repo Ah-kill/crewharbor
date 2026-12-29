@@ -144,6 +144,7 @@ test.describe('git tools in the workspace', () => {
     await page.getByRole('button', { name: 'Share' }).click();
     const dialog = page.getByRole('dialog', { name: 'Share workspace' });
     await expect(dialog.getByText('owner', { exact: true })).toBeVisible();
+    await expect(dialog.getByText(/Share only with people you trust/)).toBeVisible();
     // The only other user is an org admin, who has no working access to the environment.
     await expect(dialog.getByText(/Nobody else has working access/)).toBeVisible();
     await dialog.getByRole('button', { name: 'Close' }).click();

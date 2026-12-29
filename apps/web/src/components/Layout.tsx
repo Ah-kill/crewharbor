@@ -9,7 +9,7 @@ export function Layout() {
     <div className="shell">
       <nav className="sidebar" aria-label="Main">
         <div className="brand">
-          Engineering Platform
+          Crewharbor
           <small>{me.org.name}</small>
         </div>
         <NavLink to="/" end className={link}>Home</NavLink>

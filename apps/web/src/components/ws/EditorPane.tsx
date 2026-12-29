@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import Editor, { DiffEditor } from '@monaco-editor/react';
+import Editor from '@monaco-editor/react';
 import '../../monaco';
+import { MonacoDiff, PHONE_DIFF } from './MonacoDiff';
 
 export interface OpenFile {
   path: string;
@@ -83,14 +84,14 @@ export function EditorPane(props: {
             {file.binary ? (
               <div className="editor-empty muted">Binary or very large file, not shown.</div>
             ) : file.view === 'diff' ? (
-              <DiffEditor
+              <MonacoDiff
                 key={`diff:${file.path}`}
                 original={file.original ?? ''}
                 modified={file.value}
                 originalModelPath={`head://${file.path}`}
                 modifiedModelPath={`diff://${file.path}`}
                 theme={dark ? 'vs-dark' : 'vs'}
-                options={{ ...options, readOnly: true, renderSideBySide: !props.compact, originalEditable: false }}
+                options={{ ...options, readOnly: true, renderSideBySide: !props.compact, originalEditable: false, ...(props.compact ? PHONE_DIFF : {}) }}
               />
             ) : (
               <Editor

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { analyzeCommand } from '../src/agents/command-parse.js';
-import { classifyAws, decideTool, type PolicyContext } from '../src/agents/tool-policy.js';
+import { classifyAws, decideTool, gitCommand, isClaudeCodeFile, type PolicyContext } from '../src/agents/tool-policy.js';
 
 /**
  * The shell side of the tool policy: high-risk commands (databases, migrations, deploys,
@@ -371,6 +371,195 @@ describe('protected environments', () => {
 
   it('leave non-protected environments as before', () => {
     expectAll(['node scripts/fix.js', 'npm install', 'npm run build', 'touch a', 'ls > files.txt', 'echo $(date)', 'make'], 'allow', DEV);
+  });
+});
+
+describe('git: the subcommand decides, wherever it is on the command line', () => {
+  it('finds it behind the global options', () => {
+    const sub = (c: string) => gitCommand(analyzeCommand(c).commands[0]!.argv)?.sub;
+    expect(sub('git status')).toBe('status');
+    expect(sub('git -C push status')).toBe('status'); // the value of an option is not the subcommand
+    expect(sub('git --no-pager -C dir --git-dir=x --work-tree y log')).toBe('log');
+    expect(sub('git -c color.ui=always --namespace n diff')).toBe('diff');
+    expect(sub('git --version')).toBeUndefined();
+    expect(sub('npm push')).toBeUndefined();
+  });
+
+  it('denies pushing and configuration', () => {
+    expectAll([
+      'git push', 'git -C . push origin main', 'git --no-pager push', 'git -c http.sslVerify=true push', 'git --git-dir=.git push', 'git --git-dir .git --work-tree . push',
+      'cd src && git -C .. push', 'sh -c "git -C . push"', 'env A=1 git -P push', '/usr/bin/git -C . push', 'git send-pack origin', 'git subtree push --prefix x origin main',
+      'git lfs push origin main', 'git -C . remote add x y', 'git -C . config user.name x', 'git --no-pager credential fill', 'git -c alias.up=push up',
+    ], 'deny');
+    expect(decideTool(repo, 'PowerShell', { command: 'git -C . push' }).action).toBe('deny');
+    expect(decideTool(repo, 'Monitor', { command: 'git -C . push' }).action).toBe('deny');
+  });
+
+  it('asks before discarding work or when the subcommand is not known', () => {
+    expectAll(['git -C . reset --hard', 'git --no-pager clean -fd', 'git $ACTION origin'], 'ask');
+  });
+
+  it('leaves other commands alone', () => {
+    expectAll(['git -C . status', 'git --no-pager log --oneline -5', 'git -C push diff', 'git log --grep push', 'git -c color.ui=never show HEAD'], 'allow');
+  });
+});
+
+describe('git written so that the shell decides the subcommand', () => {
+  it('waits for the developer', () => {
+    for (const command of [
+      'git {push,origin} main', 'git -C {.,push} origin main', "D='. push'; git -C $D origin main", 'git pus? origin main',
+      'git p[u]sh origin main', 'git $SUB origin main', 'git --git-dir=$G status', '{git,push} origin main',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).not.toBe('allow');
+    }
+  });
+
+  it('leaves special characters after the subcommand alone', () => {
+    for (const command of ["git log --format='%h $x' -5", 'git show HEAD^{commit}', "git ls-files '*.ts'", 'git diff HEAD~1 -- src/[a-c].ts', 'git -C packages/api status']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+});
+
+describe('planning runs and files of Claude Code itself', () => {
+  it('shell commands that could change something wait for the developer while planning', () => {
+    const planning = (command: string, tool = 'Bash') => decideTool(repo, tool, { command }, undefined, { planning: true });
+    for (const command of [
+      'echo x > src/a.ts', 'touch a.ts', 'cp a.ts b.ts', 'sed -i s/a/b/ a.ts', "sed -n 'w out.txt' a.ts", "sed -n '1e touch x' a.ts",
+      'tee a.ts < b.ts', 'node -e "1"', 'npm test', 'git stash', 'git checkout main', 'python3 fix.py', 'find . -name x -delete',
+    ]) {
+      expect(planning(command), command).toMatchObject({ action: 'ask' });
+    }
+    expect(planning('touch a.ts')).toMatchObject({ reason: expect.stringMatching(/^Planning:/) });
+    expect(planning('touch a.ts', 'Monitor').action).toBe('ask');
+    expect(planning('Set-Content a.ts x', 'PowerShell').action).toBe('ask');
+    expect(planning('git push').action).toBe('deny');
+  });
+
+  it('a read-only name is not enough when something else could run or be written', () => {
+    for (const command of [
+      // The shell turns these words into options or extra files after the check.
+      "X='-i s/a/b/ a.ts'; sed -n 5p $X", 'sort {-oa.ts,b.ts}', 'sort -{o,u} a.ts b.ts', 'sort *', 'uniq src/*', 'uniq src/{a,b}.ts', 'git diff {--output=a.ts,HEAD}',
+      'sort "$X" a.ts', 'find . $X', 'ls | xargs sort', 'echo -oa.ts | xargs sort b.ts', 'git ls-files | xargs sed -n 5p',
+      // Another program with the same name.
+      './ls', 'bin/cat a.ts', '/usr/bin/../../ws/repo/ls', 'npx ls', 'npm exec cat', 'python3 -m jq', 'poetry run cat a.ts', 'PATH=.; ls', 'PATH=. ls', 'env ls',
+      // Shortened options, and options that write files or run programs.
+      'sort --outp=a.ts b.ts', 'sort --o a.ts b.ts', 'date --se=2020-01-01', 'git diff --outpu=a.ts', 'file --comp a', 'rg --hostname-bin=./x --hyperlink-format=default y',
+      "grep --filter='*:./x' y src", 'grep --pager=./x y src', 'grep --save-config=a.ts y', "printf -v 'a[$(id)]' x", "printf -v 'a[1]' x", "test -v 'a[1]'",
+      'nohup ls', 'strace -o a.ts ls', '/usr/bin/time -o a.ts ls',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }, undefined, { planning: true }).action, command).toBe('ask');
+      expect(decideTool(repo, 'Bash', { command }, undefined, { environmentKind: 'production' }).action, command).toBe('ask');
+    }
+  });
+
+  it('reads quotes, redirections and wrapper options the way the shell does', () => {
+    const planning = (command: string, tool = 'Bash') => decideTool(repo, tool, { command }, undefined, { planning: true }).action;
+    for (const command of [
+      // $'..' has escapes, so the quote after a backslash does not end it.
+      "echo $'\\'' ; touch made #'", "echo $(echo $'\\'' ; touch made #')", "cat $'a\\'b' ; rm x #'",
+      // -i and -0I: which word is the program depends on knowing every option.
+      'echo x | xargs -i touch echo {}', 'ls | xargs -0I cat touch cat', 'ls | xargs --replace touch cat', 'ls | xargs --max-a 1 cat',
+      'ls | xargs -e touch cat', 'ls | xargs --unknown cat', 'timeout --unknown 5 cat a.ts', 'nice --unknown cat a.ts', 'nice -2n -n echo -20 touch made', 'nice -5x cat a.ts',
+      // The option's value can turn into more words, the program among them.
+      'ls | xargs -n {1,touch} cat', 'ls | xargs -n $N cat', 'timeout {5,touch} cat', 'timeout $T cat a.ts', 'timeout -k [15] 5 cat a.ts',
+      // Outside the plain shell that is allowed here, whatever the reader makes of it.
+      "echo $$'\\' ; touch made #'", "echo $(echo $$'\\' ; touch made #')", "echo $\\\n'\\'' ; touch made #'", 'echo "$\\\n(touch made)"', 'ls \\\n src',
+      'ls ${X}', 'ls $[1]', 'ls "${X:=a}"', 'ls $1', "ls $'a'", 'ls $"a"', 'ls `x`', '(ls)', 'ls src # list', 'ls\r', 'ls \u00a0src', "ls 'a", 'ls "a',
+      'ls | xargs --process-slot-var=PATH cat', 'time -p touch made', 'coproc cat a.ts',
+      // Files written by a redirection.
+      'echo hi >& made', 'echo hi >&  made', 'echo hi > 5', 'cat <> made', 'echo hi >\\&1', "echo hi > '&1'", 'echo hi &>\\&5', 'uniq - made', 'uniq a.ts -', 'uniq -c - made', 'uniq -- a.ts -made', 'uniq -- -made',
+      // A number is only a descriptor in front of > when it is written plainly; {name}> takes the word away.
+      'timeout "5">/dev/null touch cat', "timeout '5'>/dev/null touch cat", 'timeout \\5>/dev/null touch cat', 'timeout 5""</dev/null touch cat',
+      'timeout 99999999999999999999>/dev/null touch cat', 'ls | xargs -I {x}>/dev/null cat touch', 'cat a.ts {x}</dev/null',
+      'timeout 10>/dev/null touch cat', 'echo hi >10>/dev/null',
+      // Options that name a config file with further options, or write files.
+      'grep ---evil.cfg x src', 'grep --unknown-option x src', 'grep -Q x', 'tree -R -H . -L 1',
+    ]) expect(planning(command), command).toBe('ask');
+    for (const command of [
+      "echo 'it'\\''s'", '# the sources\nls src', 'grep -rn "foo\\.bar(" src', "find src \\( -name '*.ts' -o -name '*.tsx' \\)", 'ls src; ls test && git status || true', 'ls src 2>&1', 'ls src >&2', 'ls src 2>&-', 'ls src 2>/dev/null 1>&2', 'ls src > /dev/null 2>&1', 'cat < a.ts',
+      'git ls-files | xargs -0 -n 1 cat', 'git ls-files | xargs -I {} cat {}', 'git ls-files | xargs -I% cat %', 'git ls-files | xargs -r0n1 wc -l',
+      'git ls-files | xargs --max-args=1 cat', 'git ls-files | xargs -i cat {}', 'timeout -k 5 10 cat a.ts', 'nice -n 5 cat a.ts', 'nice -10 cat a.ts',
+      "grep -rnE 'a|b' src --include='*.ts' --exclude-dir=node_modules", 'grep -A3 -B 2 x a.ts', 'grep -rne x src', 'grep --color=never -m1 x a.ts', 'tree -L 2 src',
+    ]) expect(planning(command), command).toBe('allow');
+    // PowerShell runs script blocks passed as arguments, so there the names say little.
+    for (const command of ['sort { rm x }', 'ls | cat -Path { rm x }', 'ls']) expect(planning(command, 'PowerShell'), command).toBe('ask');
+  });
+
+  it('reads long and nested commands quickly', () => {
+    for (const command of ['find . -exec '.repeat(400) + 'ls', 'find . -exec ls \\; '.repeat(400), 'xargs '.repeat(4000) + 'ls', '"$A" '.repeat(20_000), '{'.repeat(20_000), "$'".repeat(5000)]) {
+      const start = performance.now();
+      decideTool(repo, 'Bash', { command }, undefined, { planning: true });
+      expect(performance.now() - start, command.slice(0, 30)).toBeLessThan(1000);
+    }
+    expect(decideTool(repo, 'Bash', { command: 'find . -exec '.repeat(20) + 'ls' }).action).toBe('ask');
+  });
+
+  it('finds the program behind wrapper options in every mode', () => {
+    for (const command of [
+      'echo x | xargs -i psql echo {}', 'ls | xargs -0I x psql x', 'watch -d psql ls', 'env - psql -c x', 'strace -o ls psql', "echo $'\\'' ; psql -c x #'",
+      'ls | xargs --unknown ls', 'timeout {5,node} ls', 'timeout $LIMIT ls', 'time -p knex migrate:latest', 'time ! knex migrate:latest', 'time -f x knex migrate:latest',
+      'coproc knex migrate:latest', "echo $$'\\' ; knex migrate:latest #'", "echo $\\\n'\\'' ; knex migrate:latest #'", 'echo "$\\\n(knex migrate:latest)"', '-p ls',
+      // What xargs reads decides which program or subcommand runs.
+      'cat a | xargs -I status git status', 'cat a | xargs git', 'cat a | xargs git lfs', 'cat a | xargs -I{} git {} x', 'cat a | xargs npm', 'cat a | xargs terraform',
+      'cat a | xargs --replace=plan terraform plan', "cat a | xargs -I {} sh -c '{}'", 'cat a | xargs sh -c', 'cat a | xargs bash', 'cat a | xargs nice', 'cat a | xargs npx',
+      'cat a | xargs -I ls ls', 'cat a | xargs --process-slot-var=PATH ls',
+      'cat a | xargs git -C .', 'cat a | xargs -I X git -C . X', 'cat a | xargs git -c core.pager=cat', 'cat a | xargs git --git-dir .git', 'cat a | xargs git --no-pager',
+      'cat a | xargs python manage.py', 'cat a | xargs python3 ./manage.py', 'cat a | xargs php artisan', 'cat a | xargs some-unknown-tool', 'cat a | xargs -I X xargs -I Y git X', 'cat a | xargs -I ls xargs -I Y ls Y', 'cat a | xargs xargs cat',
+      'cat a | xargs rm', 'cat a | xargs -I {} rm {}', 'cat a | xargs git reset', 'cat a | xargs git checkout', 'cat a | xargs git branch', 'cat a | xargs git -C . clean',
+      'cat a | xargs -I -- rm -- src', 'cat a | xargs -I-- rm -- src', 'cat a | xargs --replace=-- rm -- src', 'cat a | xargs -I - rm -- src',
+      // find -exec runs a command of its own, with everything that applies to one.
+      'find . -name x -exec xargs -a {} rm \\;', 'find . -name x -exec xargs -a {} git reset \\;', 'find . -exec $TOOL {} \\;', "find . -exec sh -c 'knex migrate:latest' \\;",
+      "find . -exec sh -c '$TOOL' \\;", 'find . -execdir timeout $T knex {} +',
+      // Where one -exec ends and the next begins has to be plain to see.
+      'find . -exec ls "$E" -exec knex migrate:latest \\;', "find . -exec ls $'\\073' -exec knex migrate:latest \\;", 'find . -exec flock + knex migrate:latest \\;', 'find . -exec ls',
+      'find . -exec git --namespace + clean -fd \\;', 'find . $E knex migrate:latest \\;', 'find . "$E" knex migrate:latest \\;', "find . $'\\x2dexec' knex migrate:latest \\;", 'find . {-exec,knex} x \\;',
+      // {} is a name from the disk: it must not pick what runs.
+      'find deploy -exec npm run {} \\;', "find . -exec sh -c 'cat {}' \\;", 'find . -exec {} \\;', 'find . -exec git {} \\;', 'cat a | xargs bash -o pipefail',
+    ]) expect(decideTool(repo, 'Bash', { command }).action, command).toBe('ask');
+    for (const command of ['git ls-files | xargs -0 -P4 eslint', 'timeout "$LIMIT" npm test', 'timeout 60 npm test', 'timeout -s KILL 60 npm test', 'nice -n 10 npm run build',
+      'time npm test', 'time NODE_ENV=test npm test', 'git ls-files -m | xargs git add', 'git ls-files -m | xargs git -C . add', 'git ls-files | xargs npx prettier --check', 'ls | xargs mkdir -p', 'ls *.tmp | xargs rm --', "find . -name '*.tmp' -exec rm {} +", 'find "$DIR" -name "$PATTERN" -type f', 'find . -name "*.ts" -exec git add {} \\; -exec wc -l {} +',  "find . -name '*.ts' -exec grep -l x {} +", "find . -name '*.ts' -exec sh -c 'wc -l \"$1\"' _ {} \\;", 'find src -name x.ts -exec npx prettier --check {} \\;', 'ls *.tmp | xargs -I {} rm -- {}', 'git ls-files | xargs git diff --stat', 'git ls-files -m | xargs -I {} git add {}', "ls | xargs -I {} sh -c 'cat \"$1\"' _ {}",
+      'for f in *.ts; do wc -l "$f"; done', 'echo "pid $$"', 'constructor x']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+
+  it('system commands ask, words that only look like them do not', () => {
+    for (const command of ['format C:', 'format.com /q d:', 'Format-Volume -DriveLetter D', 'Clear-Disk -Number 1', 'diskpart /s x.txt', 'mkfs.ext4 /dev/sda1']) {
+      expect(decideTool(repo, 'PowerShell', { command }).action, command).toBe('ask');
+    }
+    for (const command of ['npm run format', 'cargo fmt', 'git log --format=%h', 'prettier --check format.ts']) {
+      expect(decideTool(repo, 'Bash', { command }).action, command).toBe('allow');
+    }
+  });
+
+  it('exploring runs without questions while planning', () => {
+    for (const command of [
+      'ls -la src', 'cat a.ts | head -50', 'grep -rn "retry" src', "find . -name '*.ts' -not -path './node_modules/*'", 'git log --oneline -5',
+      'git diff HEAD~1 --stat', "sed -n '10,40p' src/a.ts", "sed -n '5p' src/a.ts", 'wc -l src/*.ts', 'grep -rn x src 2>/dev/null',
+      'wc -l *.ts', 'cat "$FILE"', 'ls {src,test}', 'git ls-files | xargs wc -l', 'sort src/*.txt', 'git show HEAD^{commit}', '/usr/bin/ls src', 'timeout 5 grep -rn x src',
+      "grep -rn '*' src", 'cat a.ts | sort -u | uniq -c',
+    ]) {
+      expect(decideTool(repo, 'Bash', { command }, undefined, { planning: true }), command).toEqual({ action: 'allow' });
+    }
+  });
+
+  it('no tool changes files while planning', () => {
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+      expect(decideTool(repo, tool, { file_path: 'a.ts' }, undefined, { planning: true })).toMatchObject({ action: 'deny', reason: expect.stringMatching(/planning/) });
+      expect(decideTool(repo, tool, { file_path: 'a.ts' }).action).toBe('allow');
+    }
+    expect(decideTool(repo, 'Read', { file_path: 'a.ts' }, undefined, { planning: true }).action).toBe('allow');
+  });
+
+  it('recognises its plans and saved output, and nothing else outside the checkout', () => {
+    const own = (tool: string, file: string) => isClaudeCodeFile('/home/agent/.claude', tool, { file_path: file });
+    expect(own('Write', '/home/agent/.claude/plans/a.md')).toBe(true);
+    expect(own('Read', '/home/agent/.claude/projects/p/s/tool-results/x.txt')).toBe(true);
+    for (const [tool, file] of [
+      ['Write', '/home/agent/.claude/projects/p/s.jsonl'], ['Write', '/home/agent/.claude/settings.json'], ['Read', '/home/agent/.claude/.credentials.json'],
+      ['Read', '/home/agent/.claude/plans/../.credentials.json'], ['Read', '/etc/passwd'], ['Read', 'plans/a.md'], ['Bash', '/home/agent/.claude/plans/a.md'],
+    ] as const) expect(own(tool, file), `${tool} ${file}`).toBe(false);
   });
 });
 

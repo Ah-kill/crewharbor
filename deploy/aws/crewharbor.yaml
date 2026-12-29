@@ -1,0 +1,707 @@
+# Crewharbor on one EC2 instance. Guide: docs/03-deployment.md, "Path 1: AWS".
+#
+# DRAFT: checked with cfn-lint, and its start-up script was run in a local virtual server with
+# a stand-in for the AWS API. It has NOT been deployed to a real AWS account yet.
+# There is no v0.1.0 release yet either: set CrewharborVersion to a full commit id until there is.
+#
+# What it creates: a small network of its own, one Ubuntu 24.04 instance that installs Crewharbor
+# on first boot (deploy/install.sh), an encrypted data volume, an instance role and, by default,
+# a CloudFront address: https://<something>.cloudfront.net, which works on any phone or laptop
+# without owning a domain. There is no SSH; for a shell there is SSM Session Manager.
+#
+#   Access: cloudfront   phone or laptop -> CloudFront -> VPC origin -> internal load balancer -> instance
+#   Access: domain       phone or laptop -> Caddy on the instance (your DNS name, ports 80 and 443)
+#   Access: private      your computer -> SSM port forwarding -> instance; nothing is open
+#
+# Why an Auto Scaling group for a single instance: it replaces a broken instance by itself, and it
+# stops the old instance before starting the new one on updates, so the data volume can move over.
+# Everything worth keeping (database, encryption key, settings, checkouts, certificates) is on that
+# volume. The instance's own disk holds only what the installer can put back.
+#
+# Why a load balancer in cloudfront mode: a VPC origin points at one fixed instance or load balancer
+# and cannot be changed while CloudFront uses it, so it could not follow a replaced instance.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Crewharbor on one EC2 instance with an HTTPS address from CloudFront, your own domain, or private access only.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: First administrator }
+        Parameters: [AdminEmail, OrganizationName]
+      - Label: { default: Server }
+        Parameters: [InstanceType, DataVolumeSize, CrewharborVersion, Repository]
+      - Label: { default: How people reach it }
+        Parameters: [Access, DomainName, WebCidr, CertificateCidr]
+      - Label: { default: Restore and advanced }
+        Parameters: [DataSnapshotId, AvailabilityZone, UbuntuImageX86, UbuntuImageArm]
+
+Parameters:
+  AdminEmail:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+    ConstraintDescription: must be an email address
+    Description: Sign-in of the first administrator. The password is generated, see the stack outputs.
+  OrganizationName:
+    Type: String
+    Default: My team
+    # The values below end up in a shell script, so their characters are limited.
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9 .,&()_-]{0,79}$'
+    ConstraintDescription: letters, digits, spaces and . , & ( ) _ - only
+    Description: Your organization's name. You can change it later in the app.
+  InstanceType:
+    Type: String
+    Default: t3.xlarge
+    AllowedValues:
+      - t3.large
+      - t3.xlarge
+      - t3.2xlarge
+      - m7i-flex.large
+      - m7i.xlarge
+      - m7i.2xlarge
+      - t4g.large
+      - t4g.xlarge
+      - t4g.2xlarge
+      - m7g.xlarge
+      - m7g.2xlarge
+    Description: >-
+      xlarge (4 vCPU, 16 GB) suits 2 to 3 people, large (2 vCPU, 8 GB) one person. t4g and m7g are arm64 and cheaper;
+      workspaces then run arm64 Linux too.
+  DataVolumeSize:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 16000
+    Description: Size in GiB of the encrypted volume for the database and checkouts. It can grow later, not shrink.
+  CrewharborVersion:
+    Type: String
+    Default: v0.1.0
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$'
+    Description: Release tag or full commit id to install. Avoid a branch name, a replaced instance could then get other code.
+  Repository:
+    Type: String
+    Default: Ah-kill/crewharbor
+    AllowedPattern: '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'
+    Description: Public GitHub repository to install from, as owner/name.
+  Access:
+    Type: String
+    Default: cloudfront
+    AllowedValues: [cloudfront, domain, private]
+    Description: >-
+      cloudfront: a ready https address for phones and laptops, no domain needed. domain: your own DNS name, set below.
+      private: no address at all, only SSM port forwarding from a computer.
+  DomainName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9])?$'
+    ConstraintDescription: must be a lowercase DNS name such as platform.example.com, or empty
+    Description: Only with Access = domain. The public DNS name. Opens ports 80 and 443 and gets an HTTPS certificate.
+  WebCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$'
+    Description: Only with Access = domain. Who may reach the app (port 443), for example your office as 203.0.113.7/32.
+  CertificateCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$'
+    Description: >-
+      Only with Access = domain. Who may reach port 80, which only redirects to HTTPS and answers the certificate check.
+      Let's Encrypt checks from changing addresses, so a narrower range stops certificates from being issued and renewed.
+  DataSnapshotId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(snap-[0-9a-f]+)?$'
+    Description: >-
+      Start from the snapshot an earlier stack left behind. Keep the same value on later updates: changing it replaces the volume.
+  AvailabilityZone:
+    Type: String
+    Default: ''
+    Description: >-
+      Leave empty for a suitable zone. Set it, for example to us-east-1b, if that zone does not offer the instance type.
+      Do not change it later: a volume cannot move between zones, so you would start with an empty one.
+  UbuntuImageX86:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Canonical's current Ubuntu 24.04 image. Read again on every stack update.
+  UbuntuImageArm:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+    Description: The same for arm64 instance types.
+
+Rules:
+  DomainMode:
+    RuleCondition: !Equals [!Ref Access, domain]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DomainName, '']]
+        AssertDescription: Access = domain needs a DomainName.
+  OtherModes:
+    RuleCondition: !Not [!Equals [!Ref Access, domain]]
+    Assertions:
+      - Assert: !Equals [!Ref DomainName, '']
+        AssertDescription: DomainName is only used with Access = domain.
+
+Conditions:
+  UseCloudFront: !Equals [!Ref Access, cloudfront]
+  UseDomain: !Equals [!Ref Access, domain]
+  IsPrivate: !Equals [!Ref Access, private]
+  HasSnapshot: !Not [!Equals [!Ref DataSnapshotId, '']]
+  IsArm: !Or
+    - !Equals [!Ref InstanceType, t4g.large]
+    - !Equals [!Ref InstanceType, t4g.xlarge]
+    - !Equals [!Ref InstanceType, t4g.2xlarge]
+    - !Equals [!Ref InstanceType, m7g.xlarge]
+    - !Equals [!Ref InstanceType, m7g.2xlarge]
+  # CloudFront VPC origins leave out one zone in each of these four regions. Zone names such as
+  # us-east-1a mean a different zone in every account, so a zone is picked by its id there.
+  HasZone: !Not [!Equals [!Ref AvailabilityZone, '']]
+  InVirginia: !Equals [!Ref AWS::Region, us-east-1]
+  InCalifornia: !Equals [!Ref AWS::Region, us-west-1]
+  InTokyo: !Equals [!Ref AWS::Region, ap-northeast-1]
+  InCanada: !Equals [!Ref AWS::Region, ca-central-1]
+  PickZoneById: !And
+    - !Not [!Condition HasZone]
+    - !Or [!Condition InVirginia, !Condition InCalifornia, !Condition InTokyo, !Condition InCanada]
+
+Resources:
+  # ---- network ------------------------------------------------------------------------------------
+  # One subnet with a route out, so the instance can reach GitHub, npm and AWS through its own public
+  # address. A private subnet would need a NAT gateway for that, which costs more than the rest of the
+  # network together. What may come in is decided by the security group: nothing, except as below.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.0/26
+      AvailabilityZone: !If
+        - HasZone
+        - !Ref AvailabilityZone
+        - !If [PickZoneById, !Ref AWS::NoValue, !Select [0, !GetAZs '']]
+      AvailabilityZoneId: !If
+        - PickZoneById
+        - !If [InVirginia, use1-az1, !If [InCalifornia, usw1-az1, !If [InTokyo, apne1-az1, cac1-az1]]]
+        - !Ref AWS::NoValue
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Crewharbor server. Nothing inbound in private mode.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: !If
+        - UseCloudFront
+        - - IpProtocol: tcp
+            FromPort: 4000
+            ToPort: 4000
+            SourceSecurityGroupId: !GetAtt LoadBalancerSecurityGroup.GroupId
+            Description: Only from the internal load balancer
+        - !If
+          - UseDomain
+          - - IpProtocol: tcp
+              FromPort: 443
+              ToPort: 443
+              CidrIp: !Ref WebCidr
+              Description: The app over HTTPS
+            - IpProtocol: tcp
+              FromPort: 80
+              ToPort: 80
+              CidrIp: !Ref CertificateCidr
+              Description: Certificate check and redirect to HTTPS
+          - !Ref AWS::NoValue
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  # A fixed address for the DNS record. The instance takes it over when it starts.
+  PublicAddress:
+    Type: AWS::EC2::EIP
+    Condition: UseDomain
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  # ---- cloudfront mode: https address without a domain ----------------------------------------------
+  # The load balancer is internal: it has no public address. CloudFront reaches it through a
+  # VPC origin, a private connection into this network that only this account can use.
+  # Regions with VPC origins: see "Supported AWS Regions" on
+  # https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseCloudFront
+    Properties:
+      GroupDescription: Crewharbor internal load balancer. Only from CloudFront.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !GetAtt CloudFrontPrefixList.Id
+          Description: CloudFront's servers, from the list AWS maintains
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-load-balancer' }]
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseCloudFront
+    DependsOn: GatewayAttachment
+    Properties:
+      Type: network
+      Scheme: internal
+      Subnets: [!Ref Subnet]
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  LoadBalancerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseCloudFront
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: TCP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseCloudFront
+    Properties:
+      VpcId: !Ref Vpc
+      Port: 4000
+      Protocol: TCP
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        # Open event streams and terminals never finish by themselves, so do not wait long for them.
+        - { Key: deregistration_delay.timeout_seconds, Value: '15' }
+
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Condition: UseCloudFront
+    DependsOn: [GatewayAttachment, LoadBalancerListener]
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Ref AWS::StackName
+        Arn: !Ref LoadBalancer
+        OriginProtocolPolicy: http-only
+        HTTPPort: 80
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub 'Crewharbor (${AWS::StackName})'
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Origins:
+          - Id: server
+            DomainName: !GetAtt LoadBalancer.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              # Longest wait for the next piece of an answer: the most CloudFront allows by default.
+              # The event stream sends something every 20 seconds and the terminal every 30.
+              OriginReadTimeout: 120
+              # Below the server's own 72 seconds, so CloudFront never reuses a connection just closed.
+              OriginKeepaliveTimeout: 60
+        # Pages, API, event stream and terminal: never cached, never compressed on the way (a compressor
+        # would hold back the event stream), and passed on whole. AllViewer includes cookies, query
+        # strings, Origin and the WebSocket headers. CloudFront adds the visitor's address as the last
+        # entry of X-Forwarded-For, which is the only entry the server trusts (TRUST_PROXY_HOPS=1).
+        DefaultCacheBehavior:
+          TargetOriginId: server
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # Managed-AllViewer
+          Compress: false
+        CacheBehaviors:
+          # The web app's scripts and styles. Their names change with their content and they hold no data.
+          - PathPattern: /assets/*
+            TargetOriginId: server
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+            Compress: true
+
+  # The security group needs the id of CloudFront's address list, which differs per region and which
+  # CloudFormation cannot look up. This small function does only that, when the stack is created.
+  CloudFrontPrefixList:
+    Type: Custom::PrefixList
+    Condition: UseCloudFront
+    Properties:
+      ServiceToken: !GetAtt PrefixListFunction.Arn
+      ServiceTimeout: 60
+  PrefixListFunction:
+    Type: AWS::Lambda::Function
+    Condition: UseCloudFront
+    Properties:
+      Description: Looks up the id of CloudFront's address list for the Crewharbor stack
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt PrefixListRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          NAME = 'com.amazonaws.global.cloudfront.origin-facing'
+
+          def handler(event, context):
+              status, data, reason = cfnresponse.SUCCESS, {}, None
+              try:
+                  if event['RequestType'] != 'Delete':
+                      found = boto3.client('ec2').describe_managed_prefix_lists(
+                          Filters=[{'Name': 'prefix-list-name', 'Values': [NAME]}])['PrefixLists']
+                      data = {'Id': found[0]['PrefixListId']}
+              except Exception as error:
+                  status, reason = cfnresponse.FAILED, f'Cannot find {NAME}: {error!r}'
+              cfnresponse.send(event, context, status, data, 'cloudfront-prefix-list', reason=reason)
+  PrefixListRole:
+    Type: AWS::IAM::Role
+    Condition: UseCloudFront
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FindPrefixList
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeManagedPrefixLists
+                Resource: '*'
+
+  # ---- data ---------------------------------------------------------------------------------------
+  DataVolume:
+    Type: AWS::EC2::Volume
+    # Deleting the stack leaves a snapshot of the volume, which DataSnapshotId can start from again.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !GetAtt Subnet.AvailabilityZone
+      Size: !Ref DataVolumeSize
+      VolumeType: gp3
+      Encrypted: true
+      SnapshotId: !If [HasSnapshot, !Ref DataSnapshotId, !Ref AWS::NoValue]
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-data' }]
+
+  # ---- permissions of the server itself -------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        # Session Manager only. The managed policy AmazonSSMManagedInstanceCore is not used because it
+        # also lets the server read every parameter in the account.
+        - PolicyName: SessionManager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+        # Clients' roles, by the names infra/client-onboarding gives them. A suffix is allowed, for
+        # example CrewharborReadOnly-staging. Each role also has to trust this account and asks for its
+        # ExternalId. A role with another name needs to be added here.
+        - PolicyName: ClientRoles
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::*:role/CrewharborReadOnly*'
+                  - !Sub 'arn:${AWS::Partition}:iam::*:role/CrewharborDeploy*'
+        - PolicyName: FirstBoot
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:AttachVolume
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/${DataVolume}'
+              - Effect: Allow
+                Action: ec2:AttachVolume
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: { 'aws:ResourceTag/crewharbor:stack': !Ref AWS::StackName }
+              - Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/crewharbor/${AWS::StackName}/initial-admin-password'
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+              - !If
+                - UseDomain
+                - Effect: Allow
+                  Action: ec2:AssociateAddress
+                  Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${PublicAddress.AllocationId}'
+                - !Ref AWS::NoValue
+              - !If
+                - UseDomain
+                - Effect: Allow
+                  Action: ec2:AssociateAddress
+                  Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                  Condition:
+                    StringEquals: { 'aws:ResourceTag/crewharbor:stack': !Ref AWS::StackName }
+                - !Ref AWS::NoValue
+              - !If
+                - UseDomain
+                - Effect: Allow
+                  Action: ec2:AssociateAddress
+                  Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                  Condition:
+                    ArnEquals:
+                      ec2:Vpc: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}'
+                - !Ref AWS::NoValue
+      Tags: [{ Key: 'crewharbor:stack', Value: !Ref AWS::StackName }]
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---- the server -------------------------------------------------------------------------------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !If [IsArm, !Ref UbuntuImageArm, !Ref UbuntuImageX86]
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [!Ref SecurityGroup]
+        # Workspace containers must not get the instance role's credentials: a hop limit of 1 means
+        # the answer to a token request cannot cross the extra network hop into a container.
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 40
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Runs once, on the first boot of every instance. Output: /var/log/cloud-init-output.log
+              set -Eeuo pipefail
+              export AWS_DEFAULT_REGION='${AWS::Region}' HOME=/root
+              STACK='${AWS::StackId}'
+              VOLUME='${DataVolume}'
+              ADDRESS='${Address}'
+              DOMAIN='${DomainName}'
+              ORIGIN='${Origin}'
+              LISTEN='${Listen}'
+              VERSION='${CrewharborVersion}'
+              REPOSITORY='${Repository}'
+              ADMIN_EMAIL='${AdminEmail}'
+              ORGANIZATION='${OrganizationName}'
+              PARAMETER='/crewharbor/${AWS::StackName}/initial-admin-password'
+              PASSWORD_FILE=/etc/crewharbor/initial-admin-password
+              INSTANCE=unknown
+
+              # Tells CloudFormation how it went. Outside a stack operation there is nobody to tell.
+              finish() {
+                local result=SUCCESS
+                [ "$1" -eq 0 ] || result=FAILURE
+                echo "First boot finished: $result"
+                aws cloudformation signal-resource --stack-name "$STACK" --logical-resource-id Server \
+                  --unique-id "$INSTANCE" --status "$result" || true
+              }
+              trap 'finish $?' EXIT
+
+              retry() {
+                local try
+                for try in $(seq 1 60); do
+                  if "$@"; then return 0; fi
+                  echo "Try $try failed: $*"
+                  sleep 10
+                done
+                return 1
+              }
+
+              retry apt-get -o DPkg::Lock::Timeout=600 update
+              retry apt-get -y -o DPkg::Lock::Timeout=600 install unzip
+              retry curl -fsSL --proto '=https' -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
+              unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscli.zip
+
+              metadata=http://169.254.169.254/latest
+              token=$(curl -fsS --retry 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' $metadata/api/token)
+              INSTANCE=$(curl -fsS --retry 5 -H "X-aws-ec2-metadata-token: $token" $metadata/meta-data/instance-id)
+
+              if [ -n "$ADDRESS" ]; then
+                retry timeout 60 aws ec2 associate-address --allocation-id "$ADDRESS" --instance-id "$INSTANCE" --allow-reassociation
+              fi
+
+              # The previous instance may still be shutting down, so attaching can take a few tries.
+              DEVICE=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$VOLUME" | tr -d -)
+              attach() { [ -e "$DEVICE" ] || aws ec2 attach-volume --volume-id "$VOLUME" --instance-id "$INSTANCE" --device /dev/sdf; }
+              retry attach
+              retry test -b "$DEVICE"
+
+              # A new volume is all zeros. Anything else is an earlier instance's data: never format that.
+              blank=0
+              cmp -s -n 1048576 "$DEVICE" /dev/zero || blank=$?
+              [ "$blank" -le 1 ] || { echo "Cannot read the data volume"; exit 1; }
+              [ "$blank" -ne 0 ] || mkfs.ext4 -q -L crewharbor-data "$DEVICE"
+
+              install -d -m 0700 /srv/crewharbor
+              echo "UUID=$(blkid -s UUID -o value "$DEVICE") /srv/crewharbor ext4 defaults,nofail 0 2" >>/etc/fstab
+              mount /srv/crewharbor
+              chmod 0700 /srv/crewharbor
+              resize2fs "$DEVICE"
+              for dir in etc/crewharbor var/lib/crewharbor etc/postgresql var/lib/postgresql var/lib/caddy; do
+                install -d "/srv/crewharbor/$dir" "/$dir"
+                echo "/srv/crewharbor/$dir /$dir none bind,nofail,x-systemd.requires-mounts-for=/srv/crewharbor 0 0" >>/etc/fstab
+                mount "/$dir"
+              done
+              systemctl daemon-reload
+
+              if [ "$LISTEN" = network ]; then
+                # The load balancer connects over the network, so listening on localhost is not enough.
+                # Docker's own networks stay shut out: code in a workspace must not be able to reach the
+                # platform behind CloudFront's back, where it could claim any visitor address.
+                install -d /etc/systemd/system/crewharbor.service.d
+                cat >/etc/systemd/system/crewharbor.service.d/network.conf <<'UNIT'
+              [Service]
+              Environment=HOST=0.0.0.0
+              IPAddressDeny=172.16.0.0/12 192.168.0.0/16
+              UNIT
+              fi
+
+              retry curl -fsSL -o /root/install.sh "https://raw.githubusercontent.com/$REPOSITORY/$VERSION/deploy/install.sh"
+              options=(--repo "https://github.com/$REPOSITORY.git" --ref "$VERSION"
+                --admin-email "$ADMIN_EMAIL" --org "$ORGANIZATION" --admin-password-file "$PASSWORD_FILE")
+              if [ -n "$DOMAIN" ]; then options+=(--domain "$DOMAIN"); else options+=(--origin "$ORIGIN"); fi
+              bash /root/install.sh "${!options[@]}"
+
+              # Only written when the installer created the administrator. Read from the file, so the
+              # password is on no command line and in no log.
+              if [ -f "$PASSWORD_FILE" ]; then
+                retry aws ssm put-parameter --name "$PARAMETER" --type SecureString --overwrite --value "file://$PASSWORD_FILE"
+                rm -f "$PASSWORD_FILE"
+              fi
+            - Address: !If [UseDomain, !GetAtt PublicAddress.AllocationId, '']
+              Origin: !If [UseCloudFront, !Sub 'https://${Distribution.DomainName}', 'http://localhost:4000']
+              Listen: !If [UseCloudFront, network, localhost]
+
+  Server:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [DefaultRoute, SubnetRouteTable]
+    CreationPolicy:
+      ResourceSignal: { Count: 1, Timeout: PT45M }
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        # Stop the old instance first: the data volume can only be attached to one.
+        MinInstancesInService: 0
+        MaxBatchSize: 1
+        WaitOnResourceSignals: true
+        PauseTime: PT45M
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      MinSize: '1'
+      MaxSize: '1'
+      VPCZoneIdentifier: [!Ref Subnet]
+      TargetGroupARNs: !If [UseCloudFront, [!Ref TargetGroup], !Ref AWS::NoValue]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName, PropagateAtLaunch: true }
+        - { Key: 'crewharbor:stack', Value: !Ref AWS::StackName, PropagateAtLaunch: true }
+
+# The commands work in bash, zsh and PowerShell. They look the instance up by tag because its id
+# changes when it is replaced.
+Outputs:
+  Url:
+    Description: Where to open Crewharbor. In private mode, run ConnectCommand first and leave it running.
+    Value: !If
+      - UseCloudFront
+      - !Sub 'https://${Distribution.DomainName}'
+      - !If [UseDomain, !Sub 'https://${DomainName}', 'http://localhost:4000']
+  ConnectCommand:
+    Condition: IsPrivate
+    Description: Forwards port 4000 of your computer to the server. Needs the AWS CLI and its Session Manager plugin.
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region}
+      --target "$(aws ec2 describe-instances --region ${AWS::Region}
+      --filters 'Name=tag:crewharbor:stack,Values=${AWS::StackName}' 'Name=instance-state-name,Values=running'
+      --query 'Reservations[0].Instances[0].InstanceId' --output text)"
+      --document-name AWS-StartPortForwardingSession
+      --parameters 'portNumber=4000,localPortNumber=4000'
+  DnsRecord:
+    Condition: UseDomain
+    Description: Create this DNS record. The certificate follows within minutes of the name pointing here.
+    Value: !Sub '${DomainName} A ${PublicAddress}'
+  AdminPasswordCommand:
+    Description: Prints the first administrator's generated password. Change it after signing in.
+    Value: !Sub >-
+      aws ssm get-parameter --region ${AWS::Region} --name /crewharbor/${AWS::StackName}/initial-admin-password
+      --with-decryption --query Parameter.Value --output text
+  ShellCommand:
+    Description: Opens a shell on the server, for logs and maintenance.
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region}
+      --target "$(aws ec2 describe-instances --region ${AWS::Region}
+      --filters 'Name=tag:crewharbor:stack,Values=${AWS::StackName}' 'Name=instance-state-name,Values=running'
+      --query 'Reservations[0].Instances[0].InstanceId' --output text)"
+  StopCommand:
+    Description: Shuts the server down to save money. The data volume stays; people cannot open the app until you start it.
+    Value: !Sub >-
+      aws autoscaling update-auto-scaling-group --region ${AWS::Region}
+      --auto-scaling-group-name ${Server} --min-size 0 --desired-capacity 0
+  StartCommand:
+    Description: Starts a fresh server with the same data and address, in about ten minutes.
+    Value: !Sub >-
+      aws autoscaling update-auto-scaling-group --region ${AWS::Region}
+      --auto-scaling-group-name ${Server} --min-size 1 --desired-capacity 1
+  RoleArn:
+    Description: The server's own AWS identity, which clients' roles see in their logs.
+    Value: !GetAtt InstanceRole.Arn

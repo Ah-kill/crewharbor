@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import type { AgentTeam } from '../api';
 import { useResource } from '../hooks';
+import { delegationState, groupTeamwork, TeammateBlock, teammateTitle } from './ws/teamwork';
 
 interface TeamSession {
   id: string; title: string; model: string; costUsd: number; inputTokens: number; outputTokens: number;
@@ -63,13 +65,16 @@ export function TeamActivityCard({ appId }: { appId: string }) {
           </tbody>
         </table>
       )}
-      {open && <TranscriptView sessionId={open} onClose={() => setOpen(null)} />}
+      {open && <TranscriptView appId={appId} sessionId={open} running={!!sessions.find((s) => s.id === open)?.running} onClose={() => setOpen(null)} />}
     </div>
   );
 }
 
-function TranscriptView({ sessionId, onClose }: { sessionId: string; onClose(): void }) {
+function TranscriptView({ appId, sessionId, running, onClose }: { appId: string; sessionId: string; running: boolean; onClose(): void }) {
   const t = useResource<Transcript>(`/agent/sessions/${sessionId}/transcript`);
+  const team = useResource<AgentTeam>(`/applications/${appId}/agents`).data?.agents;
+  const titleOf = (name: string) => teammateTitle(name, team);
+  const renderEvent = (ev: TranscriptEvent) => <ReadOnlyEvent key={ev.id} ev={ev} titleOf={titleOf} />;
   return (
     <section className="stack transcript" aria-label="Transcript" style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
       <div className="page-head">
@@ -87,7 +92,10 @@ function TranscriptView({ sessionId, onClose }: { sessionId: string; onClose(): 
       {!t.data && !t.error && <p className="muted">Loading…</p>}
       {t.data && (
         <div className="stack" style={{ gap: 8 }}>
-          {t.data.events.map((ev) => <ReadOnlyEvent key={ev.id} ev={ev} />)}
+          {groupTeamwork(t.data.events).map(({ ev, delegation }) => (delegation ? (
+            <TeammateBlock key={ev.id} delegation={delegation} title={titleOf(delegation.agent)} state={delegationState(delegation, running)}
+              renderStep={renderEvent} renderText={(text) => <div className="rich">{text}</div>} />
+          ) : renderEvent(ev)))}
           {t.data.truncated && <div className="note">Only the first part of this conversation is shown.</div>}
         </div>
       )}
@@ -103,7 +111,7 @@ function toolSummary(name: string, input: Record<string, any>): string {
 }
 
 /** A compact, read-only rendering of one stored event (no approve or reply buttons). */
-function ReadOnlyEvent({ ev }: { ev: TranscriptEvent }) {
+function ReadOnlyEvent({ ev, titleOf }: { ev: TranscriptEvent; titleOf(name: string): string }) {
   const d = ev.data;
   switch (ev.kind) {
     case 'user':
@@ -129,14 +137,14 @@ function ReadOnlyEvent({ ev }: { ev: TranscriptEvent }) {
     case 'approval_request':
       return (
         <div className="msg approval">
-          <div className="msg-meta">Approval asked: {d.reason}</div>
+          <div className="msg-meta">{d.agent ? `${titleOf(d.agent)} asked for approval: ` : 'Approval asked: '}{d.reason}</div>
           <pre className="code-block">{d.tool === 'Bash' || d.tool === 'PowerShell' ? d.input?.command : JSON.stringify(d.input, null, 2)}</pre>
         </div>
       );
     case 'approval_decision':
       return <div className="note">{d.allow ? 'Allowed' : 'Rejected'}</div>;
     case 'policy_denied':
-      return <div className="note warn">Blocked: {d.reason} <code>{toolSummary(d.tool, d.input ?? {})}</code></div>;
+      return <div className="note warn">{d.agent ? `Blocked for ${titleOf(d.agent)}: ` : 'Blocked: '}{d.reason} <code>{toolSummary(d.tool, d.input ?? {})}</code></div>;
     case 'result':
       return (
         <div className={`note${d.isError ? ' warn' : ''}`}>

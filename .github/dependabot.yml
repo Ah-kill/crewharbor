@@ -1,12 +1,11 @@
 version: 2
+# Monthly and grouped, so updates stay a small routine job. Security fixes still arrive at once.
 updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 10
-    labels: [dependencies]
+      interval: monthly
+    open-pull-requests-limit: 4
     commit-message:
       prefix: deps
     groups:
@@ -28,9 +27,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
-    labels: [dependencies]
+      interval: monthly
     commit-message:
       prefix: ci
     groups:

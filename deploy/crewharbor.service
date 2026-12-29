@@ -1,0 +1,76 @@
+# systemd unit for Crewharbor (API + built web app on one port).
+# deploy/install.sh installs it. By hand (see docs/03-deployment.md):
+#   sudo cp deploy/crewharbor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now crewharbor
+#
+# Secrets (DATABASE_URL, VAULT_KEY, ...) live in /etc/crewharbor/platform.env,
+# owned by root with mode 0640 and group crewharbor. Values there override the defaults below.
+
+[Unit]
+Description=Crewharbor
+Documentation=file:///opt/crewharbor/docs/03-deployment.md
+After=network-online.target postgresql.service docker.service
+Wants=network-online.target postgresql.service docker.service
+# Data and settings may be on a separate disk: never start without it.
+RequiresMountsFor=/var/lib/crewharbor /etc/crewharbor
+
+[Service]
+Type=simple
+# A dedicated user. It is in the docker group, which is root-equivalent: never use it for anything else.
+# Workspace containers run with this user's id, so it must own the workspaces folder and must not be root.
+User=crewharbor
+Group=crewharbor
+SupplementaryGroups=docker
+WorkingDirectory=/opt/crewharbor/apps/api
+
+Environment=NODE_ENV=production
+Environment=SERVE_WEB=true
+Environment=HOST=127.0.0.1
+Environment=PORT=4000
+Environment=WORKSPACE_RUNTIME=docker
+Environment=WORKSPACES_DIR=/var/lib/crewharbor/workspaces
+Environment=HOME=/var/lib/crewharbor
+# Only used without DATABASE_URL or VAULT_KEY. The defaults are inside the code folder, which is
+# read-only for this service and replaced by updates.
+Environment=DATA_DIR=/var/lib/crewharbor/pg
+Environment=VAULT_KEY_FILE=/var/lib/crewharbor/vault.key
+EnvironmentFile=/etc/crewharbor/platform.env
+
+# Run node directly (not npm) so SIGTERM reaches the server and it shuts down cleanly.
+ExecStart=/usr/bin/node dist/main.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Hardening that still lets the service run git, the docker CLI and Claude Code's model list.
+# It limits this process only, not the containers: those are started by the Docker daemon.
+#
+# The whole file system is read-only except /var/lib/crewharbor. HOME is there too, because the
+# docker CLI keeps its builder state in ~/.docker. If you move WORKSPACES_DIR, add the new folder
+# to ReadWritePaths, and keep it out of /tmp and /home: this service has its own empty /tmp and
+# sees no /home, so the daemon would mount different folders from the ones it wrote.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/crewharbor
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0027
+# Not set on purpose: MemoryDenyWriteExecute stops Node.js, which compiles JavaScript at run time.
+
+[Install]
+WantedBy=multi-user.target

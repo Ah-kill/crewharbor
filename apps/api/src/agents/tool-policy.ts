@@ -1,5 +1,7 @@
 import path from 'node:path';
-import { analyzeCommand, flatten } from './command-parse.js';
+import { analyzeCommand, flatten, gitCommand, type ParsedCommand } from './command-parse.js';
+
+export { gitCommand };
 
 /**
  * Decides what Claude may do in a workspace, independently of what the model or the
@@ -38,6 +40,17 @@ function dumpsEnvironment(argv: string[]): boolean {
   return false;
 }
 
+/** Git subcommands that are the platform's business, wherever they appear on the command line. */
+function deniedGit(argv: string[]): string | undefined {
+  const git = gitCommand(argv);
+  if (!git) return undefined;
+  if (['push', 'send-pack', 'http-push'].includes(git.sub) || (['subtree', 'lfs'].includes(git.sub) && git.args.includes('push'))) {
+    return 'Pushing is done by the platform after you review the changes';
+  }
+  if (git.aliases || /^(remote|config|credential)(-|$)/.test(git.sub)) return 'Git remotes and configuration are managed by the platform';
+  return undefined;
+}
+
 /** Allowed only after the developer approves in the chat. */
 const NEEDS_APPROVAL: [RegExp, string][] = [
   [/\brm\s+(-[a-z]*r[a-z]*\s+|-[a-z]*f[a-z]*\s+)+/i, 'Recursive or forced delete'],
@@ -48,7 +61,7 @@ const NEEDS_APPROVAL: [RegExp, string][] = [
   [/\bterraform\s+(apply|destroy|import)\b/i, 'Infrastructure change'],
   [/\b(az|gcloud)\s/i, 'Cloud CLI command'],
   [/\b(drop|truncate)\s+(table|database|schema)\b/i, 'Destructive database statement'],
-  [/\b(shutdown|reboot|mkfs|format)\b/i, 'System command'],
+  [/\b(shutdown|reboot|mkfs)\b/i, 'System command'],
 ];
 
 const PATH_TOOLS: Record<string, string[]> = {
@@ -60,6 +73,26 @@ const PATH_TOOLS: Record<string, string[]> = {
   Glob: ['path'],
   Grep: ['path'],
 };
+
+/** Tools that change files. */
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+/**
+ * Files Claude Code keeps for itself outside the checkout: the plan it writes while planning,
+ * and long command output it saves and reads back. Its own rules decide which of them the
+ * conversation may use; anything they do not cover still arrives at `canUseTool`.
+ */
+export function isClaudeCodeFile(configDir: string, toolName: string, input: Record<string, unknown>): boolean {
+  const field = PATH_TOOLS[toolName]?.[0];
+  const file = field ? input[field] : undefined;
+  if (typeof file !== 'string') return false;
+  const P = configDir.startsWith('/') ? path.posix : path;
+  if (!P.isAbsolute(file)) return false;
+  return (EDIT_TOOLS.has(toolName) ? ['plans'] : ['plans', 'projects']).some((folder) => {
+    const rel = P.relative(P.join(configDir, folder), P.resolve(file));
+    return rel !== '' && !rel.startsWith('..') && !P.isAbsolute(rel);
+  });
+}
 
 function insideRepo(repoRoot: string, p: unknown): boolean {
   if (typeof p !== 'string' || !p) return true; // tool defaults to the working directory
@@ -78,6 +111,8 @@ function insideRepo(repoRoot: string, p: unknown): boolean {
 export interface PolicyContext {
   environmentKind?: string;
   protected?: boolean;
+  /** The run only plans: no tool may change files, and only read-only commands run without approval. */
+  planning?: boolean;
 }
 
 const ask = (reason: string): ToolDecision => ({ action: 'ask', reason });
@@ -89,6 +124,8 @@ const DB_CLIENTS = new Set([
   'mongo', 'mongosh', 'mongodump', 'mongorestore', 'mongoimport', 'mongoexport', 'sqlplus', 'sqlcmd', 'isql',
   'redis-cli', 'cqlsh', 'clickhouse-client', 'cockroach',
 ]);
+/** Windows programs that erase disks. By program name: the word `format` alone is in many harmless commands. */
+const DISK_TOOLS = new Set(['format', 'format.com', 'diskpart', 'format-volume', 'clear-disk', 'initialize-disk', 'remove-partition']);
 const MIGRATION_TOOLS = new Set(['alembic', 'flyway', 'liquibase', 'dbmate', 'goose', 'sqitch']);
 /** Package scripts named like a deploy or a database change (`npm run deploy`, `yarn db:reset`). */
 const RISKY_SCRIPT = /(^|[:_-])(deploy|migrate|migration|migrations|release|destroy|rollback|seed)([:_-]|$)|^db[:_-]/i;
@@ -108,6 +145,7 @@ function highRisk(argv: string[]): string | undefined {
   const words = args.filter((a) => !a.startsWith('-'));
   const has = (...xs: string[]) => words.some((w) => xs.includes(w));
 
+  if (DISK_TOOLS.has(prog)) return 'System command';
   if (DB_CLIENTS.has(prog)) return `Database client (${prog}): connects to a database directly`;
   if (MIGRATION_TOOLS.has(prog)) return `Database migration (${prog})`;
   if (prog === 'prisma' && has('migrate', 'db')) return 'Database migration (prisma)';
@@ -203,66 +241,120 @@ export function classifyAws(argv: string[]): AwsClass {
   return read ? { read: true } : { read: false, reason: `AWS CLI command that is not read-only (aws ${svc} ${op})`, highRisk: false };
 }
 
-// ---- Read-only allowlist for protected environments ---------------------------------
+// ---- Read-only allowlist for planning and protected environments --------------------
 
+/** Programs that only read, whatever their arguments. Those with exceptions are in `readOnlyProgram`. */
 const READ_ONLY = new Set([
-  'ls', 'cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'pwd', 'echo', 'printf', 'which', 'file', 'stat', 'du', 'df',
-  'tree', 'diff', 'cmp', 'uniq', 'cut', 'basename', 'dirname', 'realpath', 'readlink', 'date', 'whoami', 'id', 'uname',
-  'true', 'false', 'jq', 'nl', 'column', 'md5sum', 'sha1sum', 'sha256sum', 'test', '[',
+  'ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'echo', 'which', 'stat', 'du', 'df', 'diff', 'cmp', 'cut', 'basename', 'dirname',
+  'realpath', 'readlink', 'whoami', 'id', 'uname', 'true', 'false', 'jq', 'nl', 'column', 'md5sum', 'sha1sum', 'sha256sum',
 ]);
 const GIT_READ = new Set(['status', 'diff', 'log', 'show', 'blame', 'ls-files', 'ls-tree', 'rev-parse', 'describe', 'shortlog', 'cat-file']);
 const GIT_BRANCH_LIST = new Set(['-a', '-r', '-v', '-vv', '--list', '--all', '--remotes', '--show-current', '--verbose', '--merged', '--no-merged']);
 
-function readOnlyProgram(argv: string[]): boolean {
-  const [prog = '', ...args] = argv;
+/** Whether an argument is one of these long options, also shortened (`--outp=x` is `--output=x`). */
+const isLong = (arg: string, ...names: string[]) => {
+  const name = arg.split('=')[0]!;
+  return name.length > 2 && name.startsWith('--') && names.some((n) => `--${n}`.startsWith(name) || name.startsWith(`--${n}`));
+};
+
+/**
+ * The options of grep that only choose what to search and how to print it. A list of what is allowed,
+ * because Claude Code runs its own ugrep under this name, whose extra options read config files,
+ * run programs and write files.
+ */
+const GREP_SHORT = /^-([abcEFGHhILilnoPqRrsTUuvwxyZz0-9]*|[abcEFGHhILilnoPqRrsTUuvwxyZz]*[ABCDdefm].*)$/;
+const GREP_LONG = new Set([
+  'after-context', 'basic-regexp', 'before-context', 'binary-files', 'byte-offset', 'color', 'colour', 'context', 'count', 'exclude',
+  'exclude-dir', 'extended-regexp', 'files-with-matches', 'files-without-match', 'fixed-strings', 'ignore-case', 'include', 'include-dir',
+  'initial-tab', 'invert-match', 'line-number', 'line-regexp', 'max-count', 'no-filename', 'no-ignore-case', 'no-messages', 'null', 'only-matching',
+  'perl-regexp', 'quiet', 'recursive', 'regexp', 'silent', 'text', 'with-filename', 'word-regexp',
+]);
+
+/**
+ * The part of the shell language in which a command can run without a question while planning and in
+ * protected environments: plain words, quotes, `$NAME`, and `|`, `&`, `;`, `<`, `>`. The shell has many
+ * ways to make text mean something else than it seems. Instead of following them all, whatever is not
+ * in this list asks: `$(..)`, `${..}`, `$'..'`, `$$`, backticks, parentheses, comments, a line that goes on after
+ * a backslash, control characters.
+ */
+const PLAIN_SHELL = /^(?:[\w./:=@%+,^~*?[\]{}!<>|&; \t\n-]|\\[^\n]|\$[A-Za-z_]\w*(?!\w)|'[^']*'|"(?:[^"\\$`]|\\[^\n]|\$[A-Za-z_]\w*(?!\w))*")*$/;
+/** Lines at the start that are empty or only a comment. */
+const LEADING_COMMENTS = /^(?:[ \t]*(?:#[^\n]*)?\n)+/;
+
+function readOnlyProgram(c: ParsedCommand): boolean {
+  const [prog = '', ...args] = c.argv;
+  if (c.envPrefix || c.indirect) return false;
+  if (READ_ONLY.has(prog)) return true;
+  // The rest depends on the arguments, so all of them must be known.
+  if (c.unknownArgs) return false;
   switch (prog) {
     case 'git': {
       const sub = args[0] ?? '';
-      if (args.some((a) => /^(--output|--ext-diff|-O|--open-files-in-pager)/.test(a))) return false;
+      if (args.some((a) => a.startsWith('-O') || isLong(a, 'output', 'ext-diff', 'open-files-in-pager'))) return false;
       if (sub === 'branch') return args.slice(1).every((a) => GIT_BRANCH_LIST.has(a));
       return GIT_READ.has(sub);
     }
     case 'rg':
-      return !args.some((a) => /^--pre(-glob)?(=|$)/.test(a));
+      return !args.some((a) => /^--(pre(-glob)?|hostname-bin)(=|$)/.test(a));
+    case 'grep':
+    case 'egrep':
+    case 'fgrep':
+      return args.every((a) => !a.startsWith('-') || a === '--' || (a.startsWith('--') ? GREP_LONG.has(a.slice(2).split('=')[0]!) : GREP_SHORT.test(a)));
+    // `-v 'a[$(cmd)]'` runs cmd.
+    case 'printf':
+    case 'test':
+    case '[':
+      return !args.some((a) => a.startsWith('-v') || a === '-R');
     // Options that make an otherwise read-only program write files or run other programs.
     case 'sort':
-      return !args.some((a) => /^-[a-zA-Z]*[oT]/.test(a) || /^--(output|compress-program|temporary-directory|random-source)/.test(a));
+      return !args.some((a) => /^-[a-zA-Z]*[oT]/.test(a) || isLong(a, 'output', 'compress-program', 'temporary-directory', 'random-source'));
     case 'tree':
-      return !args.some((a) => /^-[a-zA-Z]*o/.test(a) || a.startsWith('--output'));
+      // -R writes a 00Tree.html in every folder.
+      return !args.some((a) => /^-[a-zA-Z]*[oR]/.test(a) || a.startsWith('--output'));
     case 'file':
-      return !args.some((a) => /^-[a-zA-Z]*[Cm]/.test(a) || /^--(compile|magic-file)/.test(a));
+      return !args.some((a) => /^-[a-zA-Z]*[Cm]/.test(a) || isLong(a, 'compile', 'magic-file'));
     case 'date':
-      return !args.some((a) => /^-[a-zA-Z]*s/.test(a) || a.startsWith('--set'));
+      return !args.some((a) => /^-[a-zA-Z]*s/.test(a) || isLong(a, 'set'));
     case 'uniq':
-      // uniq INPUT OUTPUT writes the second file.
-      return args.filter((a) => !a.startsWith('-')).length <= 1;
+      // uniq INPUT OUTPUT writes the second file. After `--` a file name can start with a dash.
+      return !c.globArgs && !args.includes('--') && args.filter((a) => a === '-' || !a.startsWith('-')).length <= 1;
+    case 'sed':
+      // Only printing lines by number (`sed -n '10,40p' file`): sed scripts can also write files and run programs.
+      return args[0] === '-n' && /^\d+(,(\d+|\$))?p$/.test(args[1] ?? '') && args.slice(2).every((a) => !a.startsWith('-'));
     case 'find':
       return !args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a));
     case 'aws':
-      return classifyAws(argv).read;
+      return classifyAws(c.argv).read;
     // Test runners are deliberately not here: tests execute the repository's own code (and its
     // package scripts), which can do anything, so in protected environments they need approval.
     default:
-      return READ_ONLY.has(prog);
+      return false;
   }
 }
 
 /**
  * Decides a shell command. Order: hard denials are checked by the caller; then high-risk
  * programs (approval everywhere), the destructive patterns, commands that compute what they
- * run, the AWS CLI, and finally, in protected environments, the read-only allowlist.
+ * run, the AWS CLI, and finally, while planning and in protected environments, the read-only allowlist.
  */
 export function decideCommand(command: string, ctx: PolicyContext = {}, dialect: 'bash' | 'powershell' = 'bash'): ToolDecision {
   const analysis = analyzeCommand(command, { dialect });
   const flat = flatten(command);
 
+  let dynamicGit = false;
   for (const c of analysis.commands) {
     const reason = highRisk(c.argv);
     if (reason) return ask(reason);
+    // The patterns below expect the subcommand right after `git`.
+    const git = gitCommand(c.argv);
+    if (!git) continue;
+    const plain = ['git', git.sub, ...git.args].join(' ');
+    for (const [re, why] of NEEDS_APPROVAL) if (re.test(plain)) return ask(why);
+    dynamicGit ||= git.unclear;
   }
   for (const [re, reason] of HIGH_RISK_TEXT) if (re.test(flat)) return ask(reason);
   for (const [re, reason] of NEEDS_APPROVAL) if (re.test(command) || re.test(flat)) return ask(reason);
-  if (analysis.dynamic) return ask('The command decides at run time what it runs, so the platform cannot check it');
+  if (analysis.dynamic || dynamicGit) return ask('The command decides at run time what it runs, so the platform cannot check it');
 
   // Read-only AWS calls run without approval; anything else, or AWS used in a way the
   // parser did not follow (more mentions than parsed calls), waits for the developer.
@@ -273,12 +365,14 @@ export function decideCommand(command: string, ctx: PolicyContext = {}, dialect:
   }
   if ((flat.match(/\baws\s/gi)?.length ?? 0) > awsCalls.length) return ask('Cloud CLI command');
 
-  if (ctx.protected || ctx.environmentKind === 'production') {
+  if (ctx.protected || ctx.environmentKind === 'production' || ctx.planning) {
+    // PowerShell runs script blocks given as arguments (`sort { ... }`), so there a name says little.
     const readOnly =
-      analysis.commands.length > 0 &&
-      !analysis.writes && !analysis.substitution && !analysis.heredoc &&
-      analysis.commands.every((c) => !c.envPrefix && readOnlyProgram(c.argv));
+      dialect === 'bash' && PLAIN_SHELL.test(command.replace(LEADING_COMMENTS, '')) && analysis.commands.length > 0 &&
+      !analysis.writes && !analysis.substitution && !analysis.heredoc && !analysis.assigns &&
+      analysis.commands.every(readOnlyProgram);
     if (!readOnly) {
+      if (ctx.planning) return ask('Planning: this command may change something. Only read-only commands run without approval until you approve a plan');
       const where = ctx.environmentKind === 'production' ? 'Production environment' : 'Protected environment';
       return ask(`${where}: only read-only commands (ls, cat, grep, git status/diff/log, read-only AWS) run without approval; tests run the repository's code, so they ask too`);
     }
@@ -295,6 +389,8 @@ export function decideTool(
 ): ToolDecision {
   if (blockedPath) return { action: 'deny', reason: `Access outside the workspace is not allowed (${blockedPath})` };
 
+  if (ctx.planning && EDIT_TOOLS.has(toolName)) return { action: 'deny', reason: 'This run is planning only, so files cannot be changed' };
+
   const pathFields = PATH_TOOLS[toolName];
   if (pathFields) {
     for (const f of pathFields) {
@@ -303,19 +399,24 @@ export function decideTool(
     return { action: 'allow' };
   }
 
-  if (toolName === 'Bash' || toolName === 'PowerShell') {
+  // Monitor runs a shell command too, and reports its output as it comes.
+  if (toolName === 'Bash' || toolName === 'PowerShell' || (toolName === 'Monitor' && input.command !== undefined)) {
     const command = String(input.command ?? '');
+    const dialect = toolName === 'PowerShell' ? 'powershell' : 'bash';
     // Also checked with quotes and backslashes removed (`git p''ush`), except the
     // environment-dump rule, which would then match words inside quoted text.
     const flat = flatten(command);
     for (const [re, reason] of HARD_DENY) {
       if (re.test(command) || (re !== ENV_DUMP && re.test(flat))) return { action: 'deny', reason };
     }
-    // The same rule on the parsed commands, which sees through quoting such as p'rint'env.
-    if (analyzeCommand(command, { dialect: toolName === 'PowerShell' ? 'powershell' : 'bash' }).commands.some((c) => dumpsEnvironment(c.argv))) {
-      return { action: 'deny', reason: 'Dumping environment variables is not allowed' };
+    // The same rules on the parsed commands, which see through quoting such as p'rint'env and
+    // through options in between such as `git -C dir push`.
+    for (const { argv } of analyzeCommand(command, { dialect }).commands) {
+      if (dumpsEnvironment(argv)) return { action: 'deny', reason: 'Dumping environment variables is not allowed' };
+      const reason = deniedGit(argv);
+      if (reason) return { action: 'deny', reason };
     }
-    return decideCommand(command, ctx, toolName === 'PowerShell' ? 'powershell' : 'bash');
+    return decideCommand(command, ctx, dialect);
   }
 
   // MCP servers are not configured by the platform; refuse anything that slips in.

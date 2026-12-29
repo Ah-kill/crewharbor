@@ -5,7 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { HttpError } from '../http/errors.js';
+import { dockerClientEnv } from './docker-env.js';
+import { hostContainerUser, identityMounts, isImageUser, userFlag, type ContainerUser } from './container-user.js';
 import { openTerminals } from './terminal-registry.js';
+
+export type { ContainerUser };
 
 /**
  * Where Claude Code runs for a workspace.
@@ -25,7 +29,7 @@ export interface WorkspaceRuntime {
    * A changed policy recreates the container (files live on the mounts and are kept).
    */
   ensure(ws: WorkspaceDirs, network?: NetworkPolicy): Promise<void>;
-  /** Kills every process the agent left behind (between runs). */
+  /** Kills every process the agent left behind (between runs). Rejects when that cannot be ensured. */
   recycle(workspaceId: string): Promise<void>;
   /** Stops the workspace's container (and proxy) to free memory; files are kept and `ensure` starts it again. */
   stop(workspaceId: string): Promise<void>;
@@ -94,7 +98,8 @@ export async function separateGitDir(ws: WorkspaceDirs): Promise<void> {
   if (current !== expected) {
     // git marks the gitfile hidden on Windows, and hidden files cannot be overwritten in place.
     await rm(dotGit, { force: true });
-    await writeFile(dotGit, expected);
+    // wx: create it or fail. A link put in its place meanwhile must not be written through.
+    await writeFile(dotGit, expected, { flag: 'wx' });
   }
 }
 
@@ -155,7 +160,7 @@ const HOST_ONLY_ENV = new Set([
 export const RUNTIME_REVISION = 'r5';
 
 export function defaultImage(claudeCodeVersion: string): string {
-  return `engineering-platform-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
+  return `crewharbor-workspace:${claudeCodeVersion}-${RUNTIME_REVISION}`;
 }
 const RUNTIME_DIR = fileURLToPath(new URL('../../../runtime/', import.meta.url));
 
@@ -171,13 +176,6 @@ const run: DockerCli = (args, opts = {}) => {
   });
 };
 
-/** Environment for the docker CLI itself: the server's, minus platform secrets. */
-function dockerClientEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const k of ['DATABASE_URL', 'VAULT_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN']) delete env[k];
-  return { ...env, ...extra };
-}
-
 export interface DockerRuntimeOptions {
   image: string;
   /** Claude Code version installed in the image when it has to be built. */
@@ -185,6 +183,8 @@ export interface DockerRuntimeOptions {
   cpus: string;
   memory: string;
   pidsLimit: number;
+  /** Who the workspace container runs as. Default: the user that owns the checkouts (see container-user.ts). */
+  user?: ContainerUser;
 }
 
 export class DockerRuntime implements WorkspaceRuntime {
@@ -215,6 +215,15 @@ export class DockerRuntime implements WorkspaceRuntime {
       })
       .catch(() => undefined);
     return next;
+  }
+
+  private containerUser(): ContainerUser {
+    if (this.opts.user) return this.opts.user;
+    try {
+      return hostContainerUser();
+    } catch (err) {
+      throw new HttpError(503, 'runtime_unavailable', (err as Error).message);
+    }
   }
 
   static containerName(workspaceId: string) {
@@ -249,9 +258,9 @@ export class DockerRuntime implements WorkspaceRuntime {
     return `ep-net-${workspaceId}`;
   }
 
-  private static policyHash(policy: NetworkPolicy): string {
+  private static policyHash(policy: NetworkPolicy, user: ContainerUser): string {
     const hosts = policy.mode === 'restricted' ? [...BUILTIN_HOSTS, ...policy.hosts].map((h) => h.toLowerCase()).sort() : [];
-    return createHash('sha256').update(`${policy.mode}|${hosts.join(',')}|${RUNTIME_REVISION}`).digest('hex').slice(0, 16);
+    return createHash('sha256').update(`${policy.mode}|${hosts.join(',')}|${RUNTIME_REVISION}${isImageUser(user) ? '' : `|${userFlag(user)}`}`).digest('hex').slice(0, 16);
   }
 
   ensure(ws: WorkspaceDirs, network: NetworkPolicy = { mode: 'restricted', hosts: [] }): Promise<void> {
@@ -266,9 +275,10 @@ export class DockerRuntime implements WorkspaceRuntime {
     await separateGitDir(ws);
     const name = DockerRuntime.containerName(ws.id);
     const proxy = DockerRuntime.proxyName(ws.id);
-    const hash = DockerRuntime.policyHash(network);
+    const user = this.containerUser();
+    const hash = DockerRuntime.policyHash(network, user);
 
-    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "engineering-platform.policy"}}', name])
+    const inspect = await this.docker(['container', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "crewharbor.policy"}}', name])
       .then((s) => s.trim().split(' '), () => null);
     if (inspect && inspect[1] !== hash) {
       // Policy changed: rebuild the container and its network setup around the same files.
@@ -284,12 +294,12 @@ export class DockerRuntime implements WorkspaceRuntime {
     if (network.mode === 'restricted') {
       const net = DockerRuntime.networkName(ws.id);
       // --internal: no route to the outside world; the proxy is the only exit.
-      await this.docker(['network', 'create', '--internal', '--label', `engineering-platform.workspace=${ws.id}`, net]).catch(() => undefined);
+      await this.docker(['network', 'create', '--internal', '--label', `crewharbor.workspace=${ws.id}`, net]).catch(() => undefined);
       await this.docker(['rm', '-f', proxy]).catch(() => undefined);
       await this.docker([
         'run', '-d',
         '--name', proxy,
-        '--label', `engineering-platform.workspace=${ws.id}`,
+        '--label', `crewharbor.workspace=${ws.id}`,
         '--restart', 'unless-stopped',
         '--user', '1000:1000',
         '--cap-drop', 'ALL',
@@ -312,10 +322,10 @@ export class DockerRuntime implements WorkspaceRuntime {
     await this.docker([
       'run', '-d',
       '--name', name,
-      '--label', 'engineering-platform.workspace=' + ws.id,
-      '--label', 'engineering-platform.policy=' + hash,
+      '--label', 'crewharbor.workspace=' + ws.id,
+      '--label', 'crewharbor.policy=' + hash,
       '--init',
-      '--user', '1000:1000',
+      '--user', userFlag(user),
       '--cap-drop', 'ALL',
       '--security-opt', 'no-new-privileges',
       '--pids-limit', String(this.opts.pidsLimit),
@@ -326,6 +336,7 @@ export class DockerRuntime implements WorkspaceRuntime {
       '--mount', `type=bind,src=${ws.repo},dst=${CONTAINER_REPO}`,
       '--mount', `type=bind,src=${ws.gitDir},dst=/ws/git,readonly`,
       '--mount', `type=bind,src=${ws.home},dst=/home/agent`,
+      ...(await identityMounts(ws.root, user)),
       // Point the Docker Desktop host aliases at the container itself, so code in the
       // workspace cannot casually reach services on the developer's machine.
       '--add-host', 'host.docker.internal=127.0.0.1',
@@ -349,7 +360,11 @@ export class DockerRuntime implements WorkspaceRuntime {
     // open; any surplus, or any failure, restarts the container (ends every process, keeps files).
     const name = DockerRuntime.containerName(workspaceId);
     const swept = await this.docker(['exec', '-e', 'PATH=/usr/bin:/bin', name, '/usr/bin/python3', '-I', '-c', SWEEP_SCRIPT, String(openTerminals(workspaceId))], { timeoutMs: 20_000 }).then(() => true, () => false);
-    if (!swept) await this.docker(['restart', '-t', '2', name]).catch(() => undefined);
+    if (swept) return;
+    // Callers start a run with someone's credential next, so a failure here must not pass silently.
+    await this.docker(['restart', '-t', '2', name]).catch(() => {
+      throw new Error('Could not end the processes left in this workspace, so nothing was started. Try again in a moment.');
+    });
   }
 
   stop(workspaceId: string): Promise<void> {
@@ -388,6 +403,7 @@ export class DockerRuntime implements WorkspaceRuntime {
       if (v === undefined || HOST_ONLY_ENV.has(k.toUpperCase())) continue;
       env[k] = v;
     }
+    const client = dockerClientEnv(env);
     // The SDK may hand us "<runtime> <script> ...flags"; inside the container `claude` is on PATH.
     const base = path.basename(options.command).toLowerCase().replace(/\.exe$/, '');
     const args = ['node', 'bun', 'deno'].includes(base) ? options.args.slice(1) : options.args;
@@ -396,17 +412,17 @@ export class DockerRuntime implements WorkspaceRuntime {
       'docker',
       [
         'exec', '-i', '-w', CONTAINER_REPO,
-        ...Object.keys(env).flatMap((k) => ['-e', k]),
+        ...client.names.flatMap((k) => ['-e', k]),
         '-e', 'HOME=/home/agent',
         '-e', 'CLAUDE_CONFIG_DIR=/home/agent/.claude',
         DockerRuntime.containerName(workspaceId),
         'claude', ...args,
       ],
-      { env: dockerClientEnv(env), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      { env: client.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
     options.signal.addEventListener('abort', () => {
       child.kill();
-      void this.recycle(workspaceId);
+      void this.recycle(workspaceId).catch(() => undefined);
     });
     return child as unknown as SpawnedProcess;
   }

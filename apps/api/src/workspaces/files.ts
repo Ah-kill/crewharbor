@@ -1,6 +1,7 @@
-import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { HttpError } from '../http/errors.js';
+import { readInside, removeInside, walkInside, writeInside } from './safe-fs.js';
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 8000;
@@ -16,6 +17,10 @@ const sameOrWithin = (child: string, parent: string) =>
  * `..` traversal, anything resolving into `.git` (including Windows aliases such as
  * `.git.`, `.git ` or `GIT~1`), symlinks that lead outside the root, and, for writes,
  * any symlink on the path at all (a dangling link would otherwise be followed on write).
+ *
+ * This answers "is this path acceptable", with a clear message. It does not make a later use of
+ * the path safe, because the container can change the checkout in between: always read, write
+ * and delete through safe-fs.ts.
  */
 export async function resolveInRepo(
   repoRoot: string,
@@ -73,50 +78,71 @@ export interface TreeEntry {
 export async function listTree(repoRoot: string): Promise<{ entries: TreeEntry[]; truncated: boolean }> {
   const entries: TreeEntry[] = [];
   let truncated = false;
-  async function walk(dir: string, prefix: string) {
-    const items = await readdir(dir, { withFileTypes: true });
-    items.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+  /** Entries per folder; put in display order (a folder, then what is in it) afterwards. */
+  const folders = new Map<string, TreeEntry[]>();
+  let count = 0;
+  await walkInside(await realpath(repoRoot), (prefix, items) => {
+    const listed: TreeEntry[] = [];
+    const into: string[] = [];
+    items.sort((a, b) => Number(b.kind === 'dir') - Number(a.kind === 'dir') || a.name.localeCompare(b.name));
     for (const item of items) {
-      if (entries.length >= MAX_TREE_ENTRIES) {
+      if (count >= MAX_TREE_ENTRIES) {
         truncated = true;
-        return;
+        break;
       }
-      const rel = prefix ? `${prefix}/${item.name}` : item.name;
       // .git is a directory in plain clones and a "gitdir:" file in platform workspaces.
-      if (item.name === '.git') continue;
-      if (item.isSymbolicLink()) {
-        entries.push({ path: rel, type: 'file' });
-      } else if (item.isDirectory()) {
-        if (item.name === '.git') continue;
-        const skipped = SKIP_DIRS.has(item.name);
-        entries.push({ path: rel, type: 'dir', ...(skipped ? { skipped } : {}) });
-        if (!skipped) await walk(path.join(dir, item.name), rel);
-      } else if (item.isFile()) {
-        entries.push({ path: rel, type: 'file' });
+      if (item.name === '.git' || item.kind === 'other') continue;
+      const rel = prefix ? `${prefix}/${item.name}` : item.name;
+      count++;
+      if (item.kind !== 'dir') {
+        listed.push({ path: rel, type: 'file' });
+        continue;
       }
+      const skipped = SKIP_DIRS.has(item.name);
+      listed.push({ path: rel, type: 'dir', ...(skipped ? { skipped } : {}) });
+      if (!skipped) into.push(item.name);
     }
-  }
-  await walk(repoRoot, '');
+    folders.set(prefix, listed);
+    return truncated ? [] : into;
+  });
+  const append = (prefix: string) => {
+    for (const e of folders.get(prefix) ?? []) {
+      entries.push(e);
+      if (e.type === 'dir') append(e.path);
+    }
+  };
+  append('');
   return { entries, truncated };
+}
+
+/** The path's parts below the root; refuses the root itself and anything under .git. */
+function segmentsOf(root: string, file: string): string[] {
+  const segments = path.relative(root, file).split(path.sep).filter(Boolean);
+  if (!segments.length) throw HttpError.badRequest('Invalid path');
+  if (segments[0]!.toLowerCase() === '.git') throw HttpError.forbidden('The .git directory is managed by the platform');
+  return segments;
 }
 
 export async function readRepoFile(repoRoot: string, rel: string): Promise<{ content: string; binary: boolean; size: number }> {
   const file = await resolveInRepo(repoRoot, rel, { mustExist: true });
-  const info = await lstat(file);
-  if (!info.isFile()) throw HttpError.badRequest('Not a file');
-  if (info.size > MAX_READ_BYTES) return { content: '', binary: true, size: info.size };
-  const buf = await readFile(file);
-  const binary = buf.subarray(0, 8000).includes(0);
-  return { content: binary ? '' : buf.toString('utf8'), binary, size: info.size };
+  // Links that stay inside the checkout may be read: follow them now, then read without links.
+  const root = await realpath(repoRoot);
+  const real = await realpath(file).catch(() => file);
+  if (real === root || !sameOrWithin(real, root)) throw HttpError.badRequest('Not a file');
+  const { data, size } = await readInside(root, segmentsOf(root, real), MAX_READ_BYTES);
+  if (!data) return { content: '', binary: true, size };
+  const binary = data.subarray(0, 8000).includes(0);
+  return { content: binary ? '' : data.toString('utf8'), binary, size };
 }
 
 export async function writeRepoFile(repoRoot: string, rel: string, content: string): Promise<void> {
   const file = await resolveInRepo(repoRoot, rel, { forWrite: true });
-  await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, content, 'utf8');
+  const root = await realpath(repoRoot);
+  await writeInside(root, segmentsOf(root, file), content);
 }
 
 export async function deleteRepoPath(repoRoot: string, rel: string): Promise<void> {
   const file = await resolveInRepo(repoRoot, rel, { mustExist: true, forWrite: true });
-  await rm(file, { recursive: true, force: true });
+  const root = await realpath(repoRoot);
+  await removeInside(root, segmentsOf(root, file));
 }

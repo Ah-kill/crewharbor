@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { dockerClientEnv } from '../workspaces/docker-env.js';
 import { DockerRuntime } from '../workspaces/runtime.js';
 
 /**
@@ -64,18 +65,16 @@ export class ContainerShell {
     for (const [k, v] of Object.entries(opts.env)) {
       if (!HOST_ONLY_ENV.has(k.toUpperCase()) && !NEVER_FORWARD.includes(k.toUpperCase())) vars[k] = v;
     }
-    const clientEnv: NodeJS.ProcessEnv = { ...process.env };
-    for (const k of NEVER_FORWARD) delete clientEnv[k];
-    Object.assign(clientEnv, vars);
+    const client = dockerClientEnv(vars);
 
     const size = clampSize(opts.cols, opts.rows);
     this.child = spawn(
       'docker',
       [
+        // Runs as the container's own unprivileged user (see workspaces/container-user.ts).
         'exec', '-i',
-        '--user', '1000:1000',
         '-w', CONTAINER_REPO,
-        ...Object.keys(vars).flatMap((k) => ['-e', k]),
+        ...client.names.flatMap((k) => ['-e', k]),
         '-e', 'HOME=/home/agent',
         '-e', 'TERM=xterm-256color',
         '-e', 'COLORTERM=truecolor',
@@ -83,7 +82,7 @@ export class ContainerShell {
         DockerRuntime.containerName(opts.workspaceId),
         'python3', BRIDGE, String(size.cols), String(size.rows),
       ],
-      { env: clientEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      { env: client.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
     this.child.stdin.on('error', () => undefined); // EPIPE after the shell exits
     this.child.on('exit', () => {

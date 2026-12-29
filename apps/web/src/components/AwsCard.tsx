@@ -218,11 +218,11 @@ function AwsForm({ envId, env, config, canEdit, canUse, presets, onSaved }: {
           <label>
             Role ARN
             <input className="mono" value={roleArn} readOnly={!canEdit} spellCheck={false} autoComplete="off"
-              placeholder="arn:aws:iam::123456789012:role/EngineeringPlatformReadOnly"
+              placeholder="arn:aws:iam::123456789012:role/CrewharborReadOnly"
               style={{ wordBreak: 'break-all' }}
               onChange={(e) => { setRoleArn(e.target.value); setSaved(false); }} />
           </label>
-          {canEdit && roleArn && !arnOk && <div className="error">Paste the RoleArn from the client's stack outputs, e.g. arn:aws:iam::123456789012:role/EngineeringPlatformReadOnly</div>}
+          {canEdit && roleArn && !arnOk && <div className="error">Paste the RoleArn from the client's stack outputs, e.g. arn:aws:iam::123456789012:role/CrewharborReadOnly</div>}
 
           <label>
             <span>

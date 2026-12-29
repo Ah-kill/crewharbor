@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type AgentSettings, type GitStatus, type SharedWorkspace, type TreeEntry } from '../api';
 import { useAuth } from '../auth';
 import { useResource } from '../hooks';
+import { unsavedEdits } from '../push';
 import { FileTree } from '../components/ws/FileTree';
 import { EditorPane, type OpenFile } from '../components/ws/EditorPane';
 import { ChangesPanel } from '../components/ws/ChangesPanel';
@@ -33,6 +34,7 @@ export default function WorkspacePage() {
   const wsId = id!;
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const { key: linkKey } = useLocation();
   const compact = useIsCompact();
   const { me } = useAuth();
   const [ws, setWs] = useState<SharedWorkspace>();
@@ -50,9 +52,22 @@ export default function WorkspacePage() {
   const [logLines, setLogLines] = useState<string[]>([]);
   // Claude is running in this workspace (anyone's run, from ChatPanel): editing and git wait.
   const [agentBusy, setAgentBusy] = useState(false);
+  const [approvalWaiting, setApprovalWaiting] = useState(false);
   const settings = useResource<AgentSettings>('/me/settings');
   const filesRef = useRef(files);
   filesRef.current = files;
+  const link = { key: linkKey, sessionId: search.get('session'), approvalId: search.get('approval') };
+
+  // A tapped notification for this workspace: on a phone the conversation may be behind another tab.
+  useEffect(() => {
+    if (link.sessionId) setMobileTab('claude');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkKey]);
+
+  useEffect(() => {
+    unsavedEdits.current = files.some((f) => f.value !== f.saved);
+    return () => { unsavedEdits.current = false; };
+  }, [files]);
 
   const log = useCallback((line: string) => setLogLines((l) => [...l.slice(-49), `${new Date().toLocaleTimeString()}  ${line}`]), []);
 
@@ -243,7 +258,7 @@ export default function WorkspacePage() {
       <p style={{ marginBottom: 0 }}>Running Claude, editing, committing and the terminal need edit access. Ask the owner if you need it.</p>
     </div>
   ) : (
-    <ChatPanel wsId={wsId} initialSessionId={search.get('session')} defaultModel={settings.data?.defaultModel ?? 'default'} onRunFinished={onRunFinished} onRunningChange={setAgentBusy} />
+    <ChatPanel wsId={wsId} applicationId={ws.applicationId} link={link} defaultModel={settings.data?.defaultModel ?? 'default'} onRunFinished={onRunFinished} onRunningChange={setAgentBusy} onWaitingChange={setApprovalWaiting} />
   );
   const mobileTabs: MobileTab[] = readOnly ? ['files', 'code', 'claude', 'changes'] : ['files', 'code', 'claude', 'changes', 'terminal'];
 
@@ -261,7 +276,8 @@ export default function WorkspacePage() {
         <span style={{ flex: 1 }} />
         {!compact && <button className="small" onClick={() => void refreshAll()}>Refresh</button>}
         <button className="small" onClick={() => setSharing(true)}>{isOwner ? 'Share' : 'People'}</button>
-        {isOwner && <button className="small danger" onClick={() => void deleteWorkspace()}>Delete</button>}
+        {/* On a phone the width goes to the branch and environment; the application page can delete too. */}
+        {isOwner && !compact && <button className="small danger" onClick={() => void deleteWorkspace()}>Delete</button>}
       </header>
       {sharing && me && <SharePanel wsId={wsId} userId={me.user.id} applicationId={ws.applicationId} onClose={() => setSharing(false)} />}
 
@@ -277,7 +293,7 @@ export default function WorkspacePage() {
           <nav className="ide-tabbar" aria-label="Workspace">
             {mobileTabs.map((t) => (
               <button key={t} className={mobileTab === t ? 'on' : ''} onClick={() => setMobileTab(t)} aria-current={mobileTab === t}>
-                {t === 'files' ? 'Files' : t === 'code' ? 'Code' : t === 'claude' ? 'Claude' : t === 'terminal' ? 'Terminal' : `Changes${changeCount ? ` (${changeCount})` : ''}`}
+                {t === 'files' ? 'Files' : t === 'code' ? 'Code' : t === 'claude' ? <>Claude{approvalWaiting && <span className="tab-alert" role="img" aria-label="needs your approval" />}</> : t === 'terminal' ? 'Terminal' : `Changes${changeCount ? ` (${changeCount})` : ''}`}
               </button>
             ))}
           </nav>

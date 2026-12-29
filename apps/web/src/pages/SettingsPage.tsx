@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, type AgentSettings, type CredentialKind, type ModelOption, type SettingsWithGithub } from '../api';
 import { GithubTokens } from '../components/GithubTokens';
+import { NotificationsCard } from '../components/NotificationsCard';
 import { useAction, useResource } from '../hooks';
 
 interface ModelsResponse { models: ModelOption[]; fetchedAt: string; errors: string[] }
@@ -14,7 +15,7 @@ export function SettingsPage() {
   if (!settings.data) return <p className="muted">Loading…</p>;
   const s = settings.data;
 
-  const save = async (patch: Partial<Pick<AgentSettings, 'authMode' | 'defaultModel'>>) => {
+  const save = async (patch: Pick<AgentSettings, 'defaultModel'>) => {
     await api('PUT', '/me/settings', patch);
     await settings.reload();
   };
@@ -26,50 +27,22 @@ export function SettingsPage() {
       <section className="card stack">
         <div>
           <h2 style={{ marginBottom: 4 }}>How Claude signs in</h2>
-          <p className="muted" style={{ margin: 0 }}>Your credentials are encrypted and used only for your own workspaces. They are never shown again after saving.</p>
+          <p className="muted" style={{ margin: 0 }}>With your own Anthropic API key. It is encrypted, used only for what you do here, and never shown again in full.</p>
         </div>
-        <div className="segmented" role="radiogroup" aria-label="Sign-in method">
-          <button role="radio" aria-checked={s.authMode === 'api_key'} className={s.authMode === 'api_key' ? 'on' : ''} onClick={() => void save({ authMode: 'api_key' })}>
-            API key
-          </button>
-          <button role="radio" aria-checked={s.authMode === 'subscription'} className={s.authMode === 'subscription' ? 'on' : ''} onClick={() => void save({ authMode: 'subscription' })}>
-            Claude subscription
-          </button>
-        </div>
-
-        {s.authMode === 'api_key' ? (
-          <CredentialField
-            kind="anthropic_api_key"
-            label="Anthropic API key"
-            placeholder="sk-ant-api03-…"
-            state={s.credentials.anthropic_api_key}
-            onChange={settings.reload}
-            help={<>Create one at <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">platform.claude.com → API keys</a>. Billed per use to that account.</>}
-          />
-        ) : (
-          <CredentialField
-            kind="claude_oauth_token"
-            label="Claude subscription token"
-            placeholder="sk-ant-oat01-…"
-            state={s.credentials.claude_oauth_token}
-            onChange={settings.reload}
-            help={
-              <div className="stack" style={{ gap: 6 }}>
-                <span>Uses your Pro, Max, Team or Enterprise plan. On your own computer, in a terminal:</span>
-                <pre className="code-block">claude setup-token</pre>
-                <span>
-                  It opens the same Claude sign-in page as <code>/login</code>. Approve it, copy the token it prints (valid for one year) and paste it here.
-                </span>
-                <span className="badge warn" style={{ justifySelf: 'start' }}>
-                  Check with Anthropic that using your subscription through this internal tool is allowed for you.
-                </span>
-              </div>
-            }
-          />
-        )}
+        <CredentialField
+          kind="anthropic_api_key"
+          label="Anthropic API key"
+          placeholder="sk-ant-api03-…"
+          state={s.credentials.anthropic_api_key}
+          onChange={settings.reload}
+          help={<>Create one at <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noreferrer">platform.claude.com → API keys</a>. Billed per use to that account.</>}
+        />
+        {s.unusedClaudeToken && <UnusedClaudeToken onRemoved={settings.reload} />}
       </section>
 
-      <ModelPicker current={s.defaultModel} onSave={(m) => save({ defaultModel: m })} authMode={s.authMode} />
+      <NotificationsCard />
+
+      <ModelPicker current={s.defaultModel} onSave={(m) => save({ defaultModel: m })} />
 
       <section className="card stack">
         <div>
@@ -98,6 +71,22 @@ export function SettingsPage() {
           </div>
         </section>
       )}
+    </div>
+  );
+}
+
+function UnusedClaudeToken({ onRemoved }: { onRemoved(): Promise<void> }) {
+  const remove = useAction(async () => {
+    await api('DELETE', '/me/credentials/claude_oauth_token');
+    await onRemoved();
+  });
+  return (
+    <div className="form-row" style={{ alignItems: 'center' }}>
+      <span className="muted" style={{ fontSize: 13 }}>
+        A Claude subscription token from an older version is still stored here. It is no longer used, because Anthropic does not let other apps keep them.
+      </span>
+      <button className="small danger" disabled={remove.pending} onClick={() => void remove.run()}>Delete it</button>
+      {remove.error && <div className="error">{remove.error}</div>}
     </div>
   );
 }
@@ -152,9 +141,9 @@ function CredentialField(props: {
   );
 }
 
-function ModelPicker({ current, onSave, authMode }: { current: string; onSave(m: string): Promise<void>; authMode: string }) {
+function ModelPicker({ current, onSave }: { current: string; onSave(m: string): Promise<void> }) {
   const [refreshKey, setRefreshKey] = useState(0);
-  const models = useResource<ModelsResponse>(`/models?refresh=${refreshKey > 0}&k=${refreshKey}&m=${authMode}`);
+  const models = useResource<ModelsResponse>(`/models?refresh=${refreshKey > 0}&k=${refreshKey}`);
   const [custom, setCustom] = useState('');
   const known = models.data?.models ?? [];
   const isKnown = known.some((m) => m.id === current);

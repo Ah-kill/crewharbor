@@ -221,7 +221,7 @@ export function NetworkCard({ appId, canEdit }: { appId: string; canEdit: boolea
             Always allowed: {policy.data.builtin.map((h) => <code key={h} className="host-chip">{h}</code>)}
           </div>
           <label>
-            Also allow (one per line: <code>api.example.com</code>, <code>*.example.com</code> or <code>host:port</code>)
+            <span>Also allow (one per line: <code>api.example.com</code>, <code>*.example.com</code> or <code>host:port</code>)</span>
             <textarea rows={4} spellCheck={false} className="mono" value={hosts} readOnly={!canEdit} onChange={(e) => setHosts(e.target.value)} placeholder={'api.example.com\n*.example.org'} />
           </label>
           <div className="muted" style={{ fontSize: 12.5 }}>

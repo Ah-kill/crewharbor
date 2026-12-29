@@ -1,4 +1,6 @@
+import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
+import type { AttentionItem } from '../api';
 import { useAuth } from '../auth';
 import { useResource } from '../hooks';
 
@@ -30,7 +32,20 @@ function ago(iso: string): string {
 export function HomePage() {
   const { me } = useAuth();
   const recent = useResource<RecentItem[]>('/me/recent');
+  const attention = useResource<{ items: AttentionItem[] }>('/me/notifications');
+  const waiting = attention.data?.items.filter((i) => i.kind === 'approval') ?? [];
   const first = me?.user.displayName.split(' ')[0];
+
+  // An app on a phone stays open for days: look again whenever somebody comes back to it.
+  const { reload: reloadRecent } = recent;
+  const { reload: reloadAttention } = attention;
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void Promise.all([reloadRecent(), reloadAttention()]);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [reloadRecent, reloadAttention]);
 
   return (
     <div className="stack">
@@ -38,6 +53,21 @@ export function HomePage() {
         <h1>Welcome back{first ? `, ${first}` : ''}</h1>
         <Link to="/clients" className="btn">All clients</Link>
       </div>
+
+      {waiting.length > 0 && (
+        <section className="stack" aria-labelledby="waiting">
+          <h2 id="waiting" style={{ margin: 0 }}>Waiting for your approval</h2>
+          <div className="recent-grid">
+            {waiting.map((i) => (
+              <Link key={i.id} to={i.url} className="card recent-card waiting-card">
+                <div className="muted recent-crumbs">{i.title.replace(/^Approval needed: /, '')}</div>
+                <div className="recent-session">{i.body}</div>
+                <div className="muted recent-meta">{ago(i.at)}<span className="recent-cta">Answer →</span></div>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="stack" aria-labelledby="continue">
         <h2 id="continue" style={{ margin: 0 }}>Continue where you left off</h2>

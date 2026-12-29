@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
-import { DiffEditor } from '@monaco-editor/react';
-import '../../monaco';
 import type { CommitSummary, FileVersions } from '../../api';
+import { MonacoDiff, PHONE_DIFF } from './MonacoDiff';
 
 const LETTER: Record<FileVersions['status'], string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R', copied: 'C', typechange: 'T' };
 const STATUS_CLASS: Record<FileVersions['status'], string> = {
@@ -104,7 +103,7 @@ export function DiffReview(props: {
                   <div className="editor-empty muted">{file.binary ? 'Binary file, not shown.' : 'Too large or too many files to show here.'}</div>
                 ) : (
                   <div className="editor-host">
-                    <DiffEditor
+                    <MonacoDiff
                       key={`${props.title}:${file.path}`}
                       original={file.original}
                       modified={file.modified}
@@ -113,7 +112,7 @@ export function DiffReview(props: {
                       theme={dark ? 'vs-dark' : 'vs'}
                       options={{
                         readOnly: true, originalEditable: false, renderSideBySide: !props.compact, automaticLayout: true,
-                        minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: props.compact ? 'on' : 'off',
+                        minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: props.compact ? 'on' : 'off', ...(props.compact ? PHONE_DIFF : {}),
                       }}
                     />
                   </div>

@@ -2,7 +2,7 @@
 
 How a new developer gets from "I have an account" to a reviewed pull request, on a laptop or a
 phone. Ten minutes of setup, once. For what an org admin sets up beforehand, see the
-[README](../README.md#using-it); for the API behind each screen, [04-api.md](04-api.md).
+[reference](06-reference.md#using-it); for the API behind each screen, [04-api.md](04-api.md).
 
 ---
 
@@ -55,14 +55,10 @@ the audit log.
 
 ## 3. Claude credential
 
-**Claude & GitHub** → *How Claude signs in*. Pick one:
+**Claude & GitHub** → *How Claude signs in*: create an API key at platform.claude.com and paste it.
+It is billed per use to that account. Claude plan logins (Pro, Max and so on) are not accepted.
 
-- **API key**: create a key at platform.claude.com and paste it. Billed per use to that account.
-- **Claude subscription**: on your own computer run `claude setup-token`. It opens the usual Claude
-  sign-in page and prints a token valid for a year; paste it here. Confirm with your lead that this
-  use is covered by your plan before relying on it.
-
-Rules: the credential is **yours alone**, never a shared one. It is stored encrypted and only ever
+Rules: the key is **yours alone**, never a shared one. It is stored encrypted and only ever
 shown as its last four characters. It is given to Claude runs in your own workspaces (commands Claude
 runs can read it, as in a local terminal) but never to the browser terminal.
 
@@ -102,7 +98,7 @@ app admin added (plus AWS endpoints when the environment has an AWS role).
 3. In **Execute** mode Claude edits files and runs commands. Risky commands (deleting files,
    `docker`, cloud CLIs, deploy or migration scripts, and so on) stop and wait for you: **Allow** or
    **Reject**. An unanswered request is refused after 15 minutes. Pushing, changing git settings and
-   reading credentials are always blocked.
+   reading credentials are refused.
 4. **Stop** ends a run at any time. A run also stops at the turn, time and cost limits set by the
    server, and at your monthly budget if an admin set one (see the **Usage** page).
 

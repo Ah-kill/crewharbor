@@ -1,6 +1,6 @@
-import { lazy, StrictMode, Suspense } from 'react';
+import { lazy, StrictMode, Suspense, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './auth';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
@@ -14,6 +14,7 @@ import { AccountPage } from './pages/AccountPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { HomePage } from './pages/HomePage';
 import { OrgSettingsPage } from './pages/OrgSettingsPage';
+import { unsavedEdits } from './push';
 
 // The IDE pulls in Monaco (large); load it only when a workspace is opened.
 const WorkspacePage = lazy(() => import('./pages/WorkspacePage'));
@@ -44,9 +45,27 @@ function App() {
   );
 }
 
+/** A tapped notification (public/sw.js) opens its page here when the app is already open. */
+function NotificationLinks() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onMessage = ({ data }: MessageEvent<{ type?: string; url?: string }>) => {
+      if (data?.type !== 'open' || !data.url) return;
+      const leaves = new URL(data.url, location.origin).pathname !== location.pathname;
+      if (leaves && unsavedEdits.current && !confirm('You have unsaved edits in this workspace. Leave it and lose them?')) return;
+      navigate(data.url);
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [navigate]);
+  return null;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>
+      <NotificationLinks />
       <AuthProvider>
         <App />
       </AuthProvider>

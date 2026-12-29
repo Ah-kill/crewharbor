@@ -1,6 +1,7 @@
 import type { Queryable } from '../db/db.js';
 import { HttpError } from '../http/errors.js';
 import { hintFor, type Vault } from '../vault/vault.js';
+import { affectsHostProcess } from '../workspaces/docker-env.js';
 
 /**
  * Generic per-environment variables. Nothing here knows about any particular service:
@@ -12,13 +13,13 @@ export const VAR_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 export const MAX_VALUE_BYTES = 32 * 1024;
 
 /** Names the platform or the runtime controls; letting a project override them would break or bypass isolation. */
-const RESERVED = new Set(['PATH', 'HOME', 'USER', 'SHELL', 'PWD', 'HOSTNAME', 'TERM', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY']);
+const RESERVED = new Set(['PATH', 'HOME', 'USER', 'SHELL', 'PWD', 'HOSTNAME', 'TERM', 'NODE_OPTIONS', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY']);
 // AWS_* is issued by the AWS broker as short-lived credentials; long-lived keys must not be pasted in.
 const RESERVED_PREFIXES = ['CLAUDE_', 'ANTHROPIC_', 'GIT_', 'DOCKER_', 'NODE_USE_ENV_PROXY', 'AWS_'];
 
 export function validateName(name: string): string {
   if (!VAR_NAME.test(name)) throw HttpError.badRequest('Use upper-case letters, digits and underscores, e.g. PAYMENT_API_KEY');
-  if (RESERVED.has(name) || RESERVED_PREFIXES.some((p) => name.startsWith(p))) {
+  if (RESERVED.has(name) || RESERVED_PREFIXES.some((p) => name.startsWith(p)) || affectsHostProcess(name)) {
     throw HttpError.badRequest(`${name} is reserved by the platform`);
   }
   return name;

@@ -57,7 +57,10 @@ export function SharePanel({ wsId, userId, applicationId, onClose }: { wsId: str
         </div>
         <p className="muted" style={{ margin: 0, fontSize: 13 }}>
           <b>Viewers</b> read files, history and diffs. <b>Editors</b> can also edit, commit, push and work with Claude, using their own credentials.
-          Only you can delete the workspace or change who has access.
+          Only {canManage ? 'you' : 'the owner'} can delete the workspace or change who has access.
+        </p>
+        <p style={{ margin: 0, fontSize: 13 }}>
+          <b>Share only with people you trust.</b> Code that someone leaves in a shared workspace runs beside your own Claude runs and can read what they can.
         </p>
         {members.data && (
           <ul className="share-list">

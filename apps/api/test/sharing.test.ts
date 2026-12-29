@@ -1,11 +1,19 @@
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
 import type { AgentDriver, AgentEvent, AgentRunInput } from '../src/agents/driver.js';
-import { registerTerminalUsers } from '../src/workspaces/terminal-registry.js';
+import { AgentManager } from '../src/agents/manager.js';
+import { loadConfig } from '../src/config.js';
 import { runGit } from '../src/git/git.js';
-import { Client, PASSWORD, seedOrg, setup, type TestEnv } from './helpers.js';
+import { buildApp } from '../src/http/app.js';
+import { Vault } from '../src/vault/vault.js';
+import { localRuntime } from '../src/workspaces/runtime.js';
+import { registerTerminalCounter, registerTerminalUsers, terminalUsers } from '../src/workspaces/terminal-registry.js';
+import { Client, PASSWORD, seedOrg, setup, WEB_ORIGIN, type TestEnv } from './helpers.js';
 
 /**
  * Workspace sharing: the owner adds viewers and editors who hold `environment.use` on the
@@ -238,6 +246,57 @@ describe('Claude runs in a shared workspace', () => {
       expect(r.json().error.message).toMatch(/terminal open/);
     } finally {
       registerTerminalUsers(() => []);
+    }
+  });
+
+  it('also not when the terminal opened after the first check, while the run was being prepared', async () => {
+    let started = false;
+    script = async function* () {
+      started = true;
+    };
+    let checks = 0;
+    registerTerminalUsers((id) => (id === wsId && ++checks > 1 ? [ids.owner!] : []));
+    try {
+      const r = await editor.post(`/api/workspaces/${wsId}/agent/run`, { prompt: 'x', mode: 'plan' });
+      expect(checks).toBe(2);
+      expect(r.statusCode).toBe(409);
+      expect(r.json().error.message).toMatch(/terminal open/);
+      expect(started).toBe(false);
+      expect((await editor.get(`/api/workspaces/${wsId}/agent/sessions`)).json().running).toBe(false); // nothing stays reserved
+    } finally {
+      registerTerminalUsers(() => []);
+    }
+  });
+
+  it('a terminal is refused when someone else\'s run was reserved after its first check', async () => {
+    // The same data behind a server that believes it has containers.
+    const app = await buildApp({
+      config: loadConfig({ WEB_ORIGIN, LOG_LEVEL: 'silent' }), db: env.db, vault: Vault.fromKey(randomBytes(32).toString('base64')),
+      workspacesDir: env.workspacesDir, runtime: { ...localRuntime, kind: 'docker' },
+    });
+    // Nobody at the first check (before the upgrade); the editor at the second (when the terminal registers).
+    const runUser = vi.spyOn(AgentManager.prototype, 'runUser').mockReturnValueOnce(undefined).mockReturnValue(ids.editor);
+    try {
+      await app.listen({ port: 0, host: '127.0.0.1' });
+      const login = await app.inject({
+        method: 'POST', url: '/api/auth/login', payload: { email: 'owner@share.test', password: PASSWORD }, headers: { origin: WEB_ORIGIN, 'x-requested-with': 'test' },
+      });
+      const cookie = String([login.headers['set-cookie']].flat()[0]).split(';')[0]!;
+      const { port } = app.server.address() as AddressInfo;
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/api/workspaces/${wsId}/terminal`, { headers: { cookie, origin: WEB_ORIGIN } });
+      const closed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        socket.on('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+        socket.on('error', reject);
+      });
+      expect(closed).toEqual({ code: 4409, reason: expect.stringMatching(/Another person is running Claude/) });
+      expect(runUser).toHaveBeenCalledTimes(2);
+      expect(terminalUsers(wsId)).toEqual([]);
+    } finally {
+      runUser.mockRestore();
+      await app.close();
+      // The registries belong to the last server that started.
+      registerTerminalUsers(() => []);
+      registerTerminalCounter(() => 0);
     }
   });
 });

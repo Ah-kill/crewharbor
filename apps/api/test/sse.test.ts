@@ -36,4 +36,4 @@ test('the event stream replays every event of a conversation in order (regressio
   expect(kinds).toEqual(['user','status','text','tool_use','tool_result','plan','status','user','status','tool_use','tool_result','text','result','status']);
   await reader.cancel();
   await env.close();
-});
+}, 30_000); // sets up its own database, which takes longer than the default limit on a busy machine

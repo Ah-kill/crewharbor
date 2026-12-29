@@ -26,7 +26,7 @@ import { Client, PASSWORD, seedOrg, WEB_ORIGIN } from './helpers.js';
  * all on the application. Production is protected.
  */
 
-const ROLE = 'arn:aws:iam::123456789012:role/EngineeringPlatformReadOnly';
+const ROLE = 'arn:aws:iam::123456789012:role/CrewharborReadOnly';
 const EXTERNAL_ID = 'ep-ext-0123456789abcdef-SECRET';
 
 class FakeSts implements StsClient {
@@ -53,7 +53,7 @@ class FakeSts implements StsClient {
   async getCallerIdentity(creds: AwsTemporaryCredentials, region: string) {
     this.identities.push({ creds, region });
     if (this.identityError) throw this.identityError;
-    return { account: '123456789012', arn: 'arn:aws:sts::123456789012:assumed-role/EngineeringPlatformReadOnly/ep-test' };
+    return { account: '123456789012', arn: 'arn:aws:sts::123456789012:assumed-role/CrewharborReadOnly/ep-test' };
   }
 
   reset() {
@@ -249,7 +249,7 @@ describe('connection test', () => {
     await put(lead, devEnvId, good({ sessionSeconds: 7200 }));
     const r = await dev.post(`/api/environments/${devEnvId}/aws/test`);
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toEqual({ account: '123456789012', arn: 'arn:aws:sts::123456789012:assumed-role/EngineeringPlatformReadOnly/ep-test' });
+    expect(r.json()).toEqual({ account: '123456789012', arn: 'arn:aws:sts::123456789012:assumed-role/CrewharborReadOnly/ep-test' });
     expect(sts.assumed).toHaveLength(1);
     expect(sts.assumed[0]).toMatchObject({ roleArn: ROLE, externalId: EXTERNAL_ID, durationSeconds: 900, region: 'eu-west-1' });
     // GetCallerIdentity is signed with the temporary credentials, not the platform's own.

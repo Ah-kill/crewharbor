@@ -7,6 +7,7 @@ import { Members } from '../components/Members';
 import { RepositoryCard, WorkspacesCard } from '../components/RepoAndWorkspaces';
 import { NetworkCard, VariablesCard } from '../components/VariablesAndNetwork';
 import { AwsCard } from '../components/AwsCard';
+import { AgentTeamCard } from '../components/AgentTeamCard';
 import { AgentInstructionsCard } from '../components/AgentInstructionsCard';
 import { TeamActivityCard } from '../components/TeamActivityCard';
 import type { Repository } from '../api';
@@ -17,6 +18,7 @@ export function ApplicationPage() {
   const app = useResource<ApplicationDetail>(`/applications/${id}`);
   const [addingEnv, setAddingEnv] = useState(false);
   const [repo, setRepo] = useState<Repository | null>(null);
+  const [accessVersion, setAccessVersion] = useState(0);
 
   const archive = useAction(async () => {
     await api('POST', `/applications/${id}/${app.data?.archivedAt ? 'unarchive' : 'archive'}`);
@@ -58,7 +60,7 @@ export function ApplicationPage() {
         {a.environments.length === 0 && <p className="muted" style={{ margin: 0 }}>No environments you can see.</p>}
         {a.environments.length > 0 && (
           <table>
-            <thead><tr><th>Name</th><th>Kind</th><th>AWS region</th><th>Your access</th><th /></tr></thead>
+            <thead><tr><th>Name</th><th>Kind</th><th className="phone-hide">AWS region</th><th>Your access</th><th /></tr></thead>
             <tbody>
               {a.environments.map((env) => (
                 <EnvironmentRowView key={env.id} env={env} isOrgAdmin={!!me?.user.isOrgAdmin} onChanged={app.reload} />
@@ -69,15 +71,23 @@ export function ApplicationPage() {
       </div>
 
       <RepositoryCard appId={a.id} canEdit={perms.includes('application.update')} onChange={setRepo} />
-      <WorkspacesCard appId={a.id} repo={repo} environments={a.environments} />
+      <WorkspacesCard
+        appId={a.id}
+        repo={repo}
+        environments={a.environments}
+        canGrant={perms.includes('grant.manage')}
+        onAccessChanged={async () => { setAccessVersion((v) => v + 1); await app.reload(); }}
+      />
       <VariablesCard environments={a.environments} isOrgAdmin={!!me?.user.isOrgAdmin} />
       <NetworkCard appId={a.id} canEdit={perms.includes('application.update')} />
       <AwsCard environments={a.environments} isOrgAdmin={!!me?.user.isOrgAdmin} onChanged={app.reload} />
+      <AgentTeamCard appId={a.id} />
       <AgentInstructionsCard appId={a.id} canEdit={perms.includes('application.update')} />
       {perms.includes('application.update') && <TeamActivityCard appId={a.id} />}
 
       {perms.includes('application.view') && (
         <Members
+          key={accessVersion}
           scopeType="application"
           scopeId={a.id}
           canManage={perms.includes('grant.manage')}
@@ -99,7 +109,7 @@ function EnvironmentRowView({ env, isOrgAdmin, onChanged }: { env: EnvironmentRo
     <tr>
       <td className="mono">{env.name}</td>
       <td>{env.kind} {env.protected && <span className="badge warn">protected</span>}</td>
-      <td className="mono muted">{env.awsRegion ?? '—'}</td>
+      <td className="mono muted phone-hide">{env.awsRegion ?? '—'}</td>
       <td>{canUse ? <span className="badge ok">can work here</span> : <span className="badge">view only</span>}</td>
       <td style={{ textAlign: 'right' }}>
         {isOrgAdmin && (

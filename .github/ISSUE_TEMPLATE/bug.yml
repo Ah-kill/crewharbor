@@ -1,0 +1,29 @@
+name: Something is broken
+description: Report a bug
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Security problem? Please do not file it here. Use **Security → Report a vulnerability** instead."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ..."
+    validations: { required: true }
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `npm run doctor`
+      description: It never prints passwords or keys, but have a look before you paste.
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Version or commit, operating system, demo or real setup
+    validations: { required: true }

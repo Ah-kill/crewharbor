@@ -238,3 +238,81 @@ a.btn { display: inline-block; color: var(--text); text-decoration: none; }
   .share-dialog { width: 100%; height: 100%; border-radius: 0; padding-top: max(16px, env(safe-area-inset-top)); }
 }
 .viewer-note { font-size: 13.5px; }
+
+/* ---- teammates in the conversation (ws/teamwork.tsx) ----------------------- */
+.mate { flex: none; min-width: 0; border: 1px solid var(--border); border-radius: 10px; font-size: 13.5px; }
+.mate.working { border-color: var(--accent); }
+.mate.waiting { border-color: #c08a00; }
+.mate-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 8px; align-items: center; width: 100%; padding: 8px 10px; border: 0; border-radius: 9px; background: transparent; text-align: left; }
+.mate-caret { color: var(--muted); font-size: 16px; line-height: 1; transition: transform .12s; }
+.mate-head[aria-expanded='true'] .mate-caret { transform: rotate(90deg); }
+.mate-name { font-weight: 600; }
+.mate-state { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.mate-task { grid-column: 2 / -1; font-size: 13px; overflow-wrap: anywhere; }
+.mate-count { color: var(--muted); }
+.mate-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0 10px 10px 13px; padding-left: 12px; border-left: 2px solid var(--border); }
+.mate-log[hidden] { display: none; }
+.mate-log .tool { border-left: 0; padding: 0; }
+.mate-log .tool.err summary { color: var(--danger); }
+.mate-log .note { padding-left: 0; }
+.mate-earlier { justify-self: start; }
+.mate-report { border-top: 1px solid var(--border); padding: 8px 10px; }
+@media (prefers-reduced-motion: reduce) { .mate-caret { transition: none; } }
+
+/* ---- working from a phone --------------------------------------------------- */
+/* The answer to an approval, and everything else to tap, belongs where the thumb is: the
+   conversation fills the screen and grows from the bottom up. */
+.ide.compact .chat { flex: 1; }
+.ide.compact .chat-log::before { content: ''; margin-top: auto; }
+.ide.compact .ide-title { flex: 1 1 auto; }
+.ide.compact .ide-title + span { display: none; }
+.ide.compact .ide-branch { display: flex; gap: 6px; align-items: center; }
+.ide.compact .ide-branch code { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ide.compact .ide-branch .badge { flex: none; }
+.ide.compact .ide-back { min-width: 40px; min-height: 40px; display: grid; place-items: center; margin-left: -8px; }
+
+/* An unanswered approval stays on the screen while the conversation goes on around it. */
+.ide.compact .msg.approval.open { position: sticky; top: 0; bottom: 0; z-index: 1; }
+.ide.compact .msg.approval.open .code-block { max-height: 30dvh; overflow-y: auto; }
+.ide.compact .approval-answer button { flex: 1; min-height: 48px; font-size: 15px; font-weight: 600; }
+.msg.approval:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tab-alert { display: inline-block; width: 8px; height: 8px; margin-left: 5px; border-radius: 50%; background: #c08a00; vertical-align: 1px; }
+
+/* While Claude works nothing can be typed; Stop is the only control that does something. */
+.ide.compact .chat-input.running > textarea,
+.ide.compact .chat-input.running .segmented,
+.ide.compact .chat-input.running .model-select { display: none; }
+.chat-gap { flex: 1; }
+.ide.compact .chat-input { grid-template-columns: minmax(0, 1fr); }
+.ide.compact .chat-controls { flex-wrap: nowrap; }
+.ide.compact .chat-controls button { white-space: nowrap; flex: none; min-height: 40px; }
+.ide.compact .chat-controls .segmented { flex: none; }
+.ide.compact .chat-controls .model-select { flex: 1 1 0; min-width: 0; max-width: 200px; min-height: 40px; }
+.ide.compact .chat-input:not(.running) .chat-gap { display: none; }
+.ide.compact .chat-controls button:last-child { margin-left: auto; }
+
+/* Tabs as wide as their text needs, so "Changes (12)" is not cut off. */
+.ide-tabbar { display: flex; }
+.ide-tabbar button { flex: 1 1 auto; }
+.changes-done { justify-self: start; font-size: 13px; padding: 4px 10px; white-space: normal; }
+
+.waiting-card { border-color: #c08a00; }
+@media (max-width: 760px) {
+  .sidebar { padding-top: max(8px, env(safe-area-inset-top)); }
+  .phone-hide { display: none; }
+  /* Lists to pick a client, project or workspace from: the name is a full-size tap target. */
+  .pick-table td:first-child > a { display: block; padding: 11px 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+}
+
+/* settings: notifications */
+.push-note { margin: 0; padding: 10px 12px; border-radius: var(--radius); background: var(--surface-2); }
+.push-note ol { margin: 6px 0 0; padding-left: 20px; display: grid; gap: 4px; }
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; font-size: 14px; cursor: pointer; }
+.switch input { appearance: none; flex: none; position: relative; width: 46px; height: 28px; margin: 0; padding: 0; border: 1px solid var(--muted); border-radius: 999px; background: var(--surface-2); cursor: inherit; transition: background .15s; }
+.switch input::before { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
+.switch input:checked { background: var(--accent); border-color: var(--accent); }
+.switch input:checked::before { transform: translateX(18px); background: var(--accent-text); }
+.switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:disabled { opacity: .55; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .switch input, .switch input::before { transition: none; } }
+@media (forced-colors: active) { .switch input::before { background: ButtonText; } .switch input:checked::before { background: Highlight; } }

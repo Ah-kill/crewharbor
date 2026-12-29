@@ -85,6 +85,10 @@ export function runGit(args: string[], opts: GitOptions): Promise<string> {
     ['submodule.recurse', 'false'],
     ['fetch.recurseSubmodules', 'false'],
     ['push.recurseSubmodules', 'no'],
+    // Nor look inside one to see whether it changed: that starts a second git process that
+    // reads the nested repository's own config, which code in the container can write.
+    ['diff.ignoreSubmodules', 'all'],
+    ['status.submoduleSummary', 'false'],
   ];
   if (opts.token) {
     const basic = Buffer.from(`x-access-token:${opts.token}`).toString('base64');
@@ -111,11 +115,32 @@ export function runGit(args: string[], opts: GitOptions): Promise<string> {
         else if (err) {
           const clean = redactToken(String(stderr || err.message), opts.token);
           const timedOut = (err as { killed?: boolean }).killed === true;
-          reject(new GitError(`git ${args[0]} failed: ${clean.trim().split('\n').slice(-3).join(' ')}`, clean, timedOut));
+          const message = signInProblem(clean, Boolean(opts.token)) ?? `git ${args[0]} failed: ${clean.trim().split('\n').slice(-3).join(' ')}`;
+          reject(new GitError(message, clean, timedOut));
         } else resolve(stdout);
       },
     );
   });
+}
+
+/**
+ * What to do about it when git failed because of the GitHub token, or null for any other failure.
+ * Git asks for a username both when there is no token and when GitHub refuses the one it got.
+ */
+export function signInProblem(stderr: string, hasToken: boolean): string | null {
+  if (/could not read (Username|Password)|Authentication failed|Invalid username or token/i.test(stderr)) {
+    return hasToken
+      ? 'GitHub did not accept your token. It may have expired: save a new one in Settings.'
+      : 'GitHub asks for a sign-in to do this. Add a GitHub token in Settings, then try again.';
+  }
+  if (/returned error: 403/i.test(stderr)) {
+    const said = /^remote: (.+)$/m.exec(stderr)?.[1]?.trim();
+    return `Your GitHub token is not allowed to do this. It needs access to this repository with "Contents: Read and write".${said ? ` GitHub said: ${said}` : ''}`;
+  }
+  if (/Repository not found|repository '[^']*' not found/i.test(stderr)) {
+    return 'GitHub cannot find this repository, or your token cannot see this repository. Check the name, and the token in Settings.';
+  }
+  return null;
 }
 
 /**
@@ -208,7 +233,8 @@ function afterFields(entry: string, n: number): string {
  * come through whole.
  */
 export async function status(cwd: string): Promise<RepoStatus> {
-  const out = await runGit(['status', '--porcelain=v2', '-b', '-z', '--untracked-files=all'], { cwd });
+  // --ignore-submodules on the command line also outranks an `ignore` setting in .gitmodules.
+  const out = await runGit(['status', '--porcelain=v2', '-b', '-z', '--untracked-files=all', '--ignore-submodules=all'], { cwd });
   const parts = out.split('\0');
   const result: RepoStatus = { branch: '', detached: false, head: null, ahead: 0, behind: 0, files: [] };
   for (let i = 0; i < parts.length; i++) {
@@ -258,6 +284,36 @@ export async function status(cwd: string): Promise<RepoStatus> {
     if (path) result.files.push({ path, code, status: s });
   }
   return result;
+}
+
+/** Paths the index records as nested repositories (submodules). Reads only the index. */
+export async function gitlinks(cwd: string): Promise<string[]> {
+  const out = await runGit(['ls-files', '--stage', '-z'], { cwd });
+  return out.split('\0').filter((e) => e.startsWith('160000 ')).map((e) => e.slice(e.indexOf('\t') + 1));
+}
+
+/**
+ * Stages every change and commits it. Nested repositories are left out on purpose: git would
+ * inspect them using their own config, on this machine, and that config comes from the container.
+ * Submodules the project already has stay at their recorded commit; new ones are refused.
+ */
+export async function commitAll(cwd: string, message: string, author: { name: string; email: string }): Promise<string> {
+  const known = await gitlinks(cwd);
+  await runGit(['add', '-A', '--', '.', ...known.map((p) => `:(exclude,top,literal)${p}`)], { cwd }).catch(gitBadRequest);
+  const added = (await gitlinks(cwd)).filter((p) => !known.includes(p));
+  if (added.length) {
+    await runGit(['rm', '-r', '-f', '-q', '--cached', '--', ...added.map((p) => `:(top,literal)${p}`)], { cwd }).catch(gitBadRequest);
+    throw HttpError.badRequest(
+      `These folders are git repositories of their own, so they cannot be committed: ${added.slice(0, 5).join(', ')}. Delete the .git folder inside them, or remove them.`,
+    );
+  }
+  // With nothing staged, `git commit` would print a full status, which looks inside submodules.
+  const staged = (await resolveCommit(cwd, 'HEAD'))
+    ? await runGit(['diff-index', '--cached', '--name-only', '-z', '--ignore-submodules=all', 'HEAD'], { cwd })
+    : await runGit(['ls-files', '-z'], { cwd });
+  if (!staged) throw HttpError.badRequest('There are no changes to commit');
+  await runGit(['commit', '-q', '-m', message], { cwd, author }).catch(gitBadRequest);
+  return (await runGit(['rev-parse', 'HEAD'], { cwd })).trim();
 }
 
 /** The checked-out branch for commands that act on it; refuses a detached HEAD with a clear 400. */
