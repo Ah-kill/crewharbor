@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { HttpError } from '../http/errors.js';
+import { dockerClientEnv } from './docker-env.js';
 import { hostContainerUser, identityMounts, isImageUser, userFlag, type ContainerUser } from './container-user.js';
 import { openTerminals } from './terminal-registry.js';
 
@@ -97,7 +98,8 @@ export async function separateGitDir(ws: WorkspaceDirs): Promise<void> {
   if (current !== expected) {
     // git marks the gitfile hidden on Windows, and hidden files cannot be overwritten in place.
     await rm(dotGit, { force: true });
-    await writeFile(dotGit, expected);
+    // wx: create it or fail. A link put in its place meanwhile must not be written through.
+    await writeFile(dotGit, expected, { flag: 'wx' });
   }
 }
 
@@ -173,13 +175,6 @@ const run: DockerCli = (args, opts = {}) => {
     });
   });
 };
-
-/** Environment for the docker CLI itself: the server's, minus platform secrets. */
-function dockerClientEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const k of ['DATABASE_URL', 'VAULT_KEY', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN']) delete env[k];
-  return { ...env, ...extra };
-}
 
 export interface DockerRuntimeOptions {
   image: string;
@@ -404,6 +399,7 @@ export class DockerRuntime implements WorkspaceRuntime {
       if (v === undefined || HOST_ONLY_ENV.has(k.toUpperCase())) continue;
       env[k] = v;
     }
+    const client = dockerClientEnv(env);
     // The SDK may hand us "<runtime> <script> ...flags"; inside the container `claude` is on PATH.
     const base = path.basename(options.command).toLowerCase().replace(/\.exe$/, '');
     const args = ['node', 'bun', 'deno'].includes(base) ? options.args.slice(1) : options.args;
@@ -412,13 +408,13 @@ export class DockerRuntime implements WorkspaceRuntime {
       'docker',
       [
         'exec', '-i', '-w', CONTAINER_REPO,
-        ...Object.keys(env).flatMap((k) => ['-e', k]),
+        ...client.names.flatMap((k) => ['-e', k]),
         '-e', 'HOME=/home/agent',
         '-e', 'CLAUDE_CONFIG_DIR=/home/agent/.claude',
         DockerRuntime.containerName(workspaceId),
         'claude', ...args,
       ],
-      { env: dockerClientEnv(env), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+      { env: client.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
     options.signal.addEventListener('abort', () => {
       child.kill();

@@ -85,6 +85,10 @@ export function runGit(args: string[], opts: GitOptions): Promise<string> {
     ['submodule.recurse', 'false'],
     ['fetch.recurseSubmodules', 'false'],
     ['push.recurseSubmodules', 'no'],
+    // Nor look inside one to see whether it changed: that starts a second git process that
+    // reads the nested repository's own config, which code in the container can write.
+    ['diff.ignoreSubmodules', 'all'],
+    ['status.submoduleSummary', 'false'],
   ];
   if (opts.token) {
     const basic = Buffer.from(`x-access-token:${opts.token}`).toString('base64');
@@ -208,7 +212,8 @@ function afterFields(entry: string, n: number): string {
  * come through whole.
  */
 export async function status(cwd: string): Promise<RepoStatus> {
-  const out = await runGit(['status', '--porcelain=v2', '-b', '-z', '--untracked-files=all'], { cwd });
+  // --ignore-submodules on the command line also outranks an `ignore` setting in .gitmodules.
+  const out = await runGit(['status', '--porcelain=v2', '-b', '-z', '--untracked-files=all', '--ignore-submodules=all'], { cwd });
   const parts = out.split('\0');
   const result: RepoStatus = { branch: '', detached: false, head: null, ahead: 0, behind: 0, files: [] };
   for (let i = 0; i < parts.length; i++) {
@@ -258,6 +263,36 @@ export async function status(cwd: string): Promise<RepoStatus> {
     if (path) result.files.push({ path, code, status: s });
   }
   return result;
+}
+
+/** Paths the index records as nested repositories (submodules). Reads only the index. */
+export async function gitlinks(cwd: string): Promise<string[]> {
+  const out = await runGit(['ls-files', '--stage', '-z'], { cwd });
+  return out.split('\0').filter((e) => e.startsWith('160000 ')).map((e) => e.slice(e.indexOf('\t') + 1));
+}
+
+/**
+ * Stages every change and commits it. Nested repositories are left out on purpose: git would
+ * inspect them using their own config, on this machine, and that config comes from the container.
+ * Submodules the project already has stay at their recorded commit; new ones are refused.
+ */
+export async function commitAll(cwd: string, message: string, author: { name: string; email: string }): Promise<string> {
+  const known = await gitlinks(cwd);
+  await runGit(['add', '-A', '--', '.', ...known.map((p) => `:(exclude,top,literal)${p}`)], { cwd }).catch(gitBadRequest);
+  const added = (await gitlinks(cwd)).filter((p) => !known.includes(p));
+  if (added.length) {
+    await runGit(['rm', '-r', '-f', '-q', '--cached', '--', ...added.map((p) => `:(top,literal)${p}`)], { cwd }).catch(gitBadRequest);
+    throw HttpError.badRequest(
+      `These folders are git repositories of their own, so they cannot be committed: ${added.slice(0, 5).join(', ')}. Delete the .git folder inside them, or remove them.`,
+    );
+  }
+  // With nothing staged, `git commit` would print a full status, which looks inside submodules.
+  const staged = (await resolveCommit(cwd, 'HEAD'))
+    ? await runGit(['diff-index', '--cached', '--name-only', '-z', '--ignore-submodules=all', 'HEAD'], { cwd })
+    : await runGit(['ls-files', '-z'], { cwd });
+  if (!staged) throw HttpError.badRequest('There are no changes to commit');
+  await runGit(['commit', '-q', '-m', message], { cwd, author }).catch(gitBadRequest);
+  return (await runGit(['rev-parse', 'HEAD'], { cwd })).trim();
 }
 
 /** The checked-out branch for commands that act on it; refuses a detached HEAD with a clear 400. */

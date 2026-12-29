@@ -402,7 +402,7 @@ export async function workspaceRoutes(app: FastifyInstance, deps: RouteDeps) {
       const entry = s.files.find((f) => f.path === path.replace(/\\/g, '/'));
       if (!entry) return;
       if (entry.status === 'untracked' || entry.code === 'A ') {
-        await git.runGit(['rm', '--cached', '-q', '--ignore-unmatch', '--', path], { cwd: paths.repo }).catch(() => undefined);
+        await git.runGit(['rm', '-f', '--cached', '-q', '--ignore-unmatch', '--', path], { cwd: paths.repo }).catch(() => undefined);
         await deleteRepoPath(paths.repo, path);
       } else {
         await git.runGit(['restore', '--source=HEAD', '--staged', '--worktree', '--', path], { cwd: paths.repo }).catch(git.gitBadRequest);
@@ -439,7 +439,7 @@ export async function workspaceRoutes(app: FastifyInstance, deps: RouteDeps) {
         target = `refs/remotes/origin/${current}`;
       } else if (!(await git.resolveCommit(paths.repo, 'HEAD'))) {
         // No commits yet (new repository): there is nothing to reset to, only files to remove.
-        await git.runGit(['rm', '-r', '--cached', '-q', '--ignore-unmatch', '--', '.'], { cwd: paths.repo });
+        await git.runGit(['rm', '-r', '-f', '--cached', '-q', '--ignore-unmatch', '--', '.'], { cwd: paths.repo });
         await git.runGit(['clean', '-fd', '-q'], { cwd: paths.repo });
         return current;
       }
@@ -491,7 +491,7 @@ export async function workspaceRoutes(app: FastifyInstance, deps: RouteDeps) {
       const s = await git.status(paths.repo);
       if (s.files.length && !body.create) throw HttpError.badRequest('Commit or discard your changes before switching branches');
       await git
-        .runGit(body.create ? ['checkout', '-b', branch] : ['checkout', branch], { cwd: paths.repo })
+        .runGit(body.create ? ['checkout', '-q', '-b', branch] : ['checkout', '-q', branch], { cwd: paths.repo })
         .catch((e: git.GitError) => {
           throw HttpError.badRequest(e.message);
         });
@@ -508,11 +508,7 @@ export async function workspaceRoutes(app: FastifyInstance, deps: RouteDeps) {
     const sha = await withWorkspaceLock(row.id, async () => {
       const s = await git.status(paths.repo);
       if (!s.files.length) throw HttpError.badRequest('There are no changes to commit');
-      await git.runGit(['add', '-A'], { cwd: paths.repo }).catch(git.gitBadRequest);
-      await git
-        .runGit(['commit', '-q', '-m', message], { cwd: paths.repo, author: { name: user.displayName, email: user.email } })
-        .catch(git.gitBadRequest);
-      return (await git.runGit(['rev-parse', 'HEAD'], { cwd: paths.repo })).trim();
+      return git.commitAll(paths.repo, message, { name: user.displayName, email: user.email });
     });
     await auditWs(user, row, 'git.commit', { sha, message: message.slice(0, 200) });
     return { sha };

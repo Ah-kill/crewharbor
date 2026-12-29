@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentDriver } from '../src/agents/driver.js';
 import { decideTool } from '../src/agents/tool-policy.js';
-import { runGit } from '../src/git/git.js';
+import { gitlinks, runGit } from '../src/git/git.js';
 import { Client, PASSWORD, seedOrg, setup, type TestEnv } from './helpers.js';
 
 /**
@@ -106,5 +106,68 @@ describe('C1: the checkout cannot redirect host-side git', () => {
       expect(decideTool(root, 'Write', { file_path }).action, file_path).toBe('deny');
     }
     expect(decideTool(root, 'Write', { file_path: '.gitattributes' }).action).toBe('allow');
+  });
+});
+
+/**
+ * C2: a nested repository inside the checkout has a config of its own, which container code can
+ * write. Host-side git must never look inside one, whether it is new or already a submodule.
+ */
+describe('C2: host-side git stays out of nested repositories', () => {
+  const repo = () => path.join(env.workspacesDir, wsId, 'repo');
+  const nestedMarker = () => path.join(tmp, 'NESTED');
+
+  /** A repository in the checkout whose own config names a filter, with a changed file to filter. */
+  async function nest(rel: string) {
+    const dir = path.join(repo(), rel);
+    await runGit(['init', '-q', '-b', 'main', dir], { cwd: tmp });
+    await writeFile(path.join(dir, 'a.txt'), 'one\n');
+    await runGit(['add', '-A'], { cwd: dir });
+    await runGit(['commit', '-q', '-m', 'nested'], { cwd: dir, author: { name: 'n', email: 'n@n' } });
+    const cmd = `node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${JSON.stringify(nestedMarker())}`;
+    await runGit(['config', 'filter.x.clean', cmd], { cwd: dir });
+    await writeFile(path.join(dir, '.gitattributes'), '* filter=x\n');
+    await writeFile(path.join(dir, 'a.txt'), 'two\n');
+    return dir;
+  }
+
+  it('refuses to commit a new nested repository, and commits once it is gone', async () => {
+    await dev.post(`/api/workspaces/${wsId}/git/reset`, { to: 'head' });
+    const dir = await nest('vendor/lib');
+    await writeFile(path.join(repo(), 'app.js'), 'console.log(4);\n');
+    const refused = await dev.post(`/api/workspaces/${wsId}/git/commit`, { message: 'with nested' });
+    expect(refused.statusCode, refused.body).toBe(400);
+    expect(refused.json().error.message).toContain('vendor/lib');
+    expect(await gitlinks(repo())).toEqual([]); // not left staged either
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    expect((await dev.post(`/api/workspaces/${wsId}/git/commit`, { message: 'without nested' })).statusCode).toBe(200);
+    expect(await exists(nestedMarker())).toBe(false);
+  });
+
+  it('never inspects a submodule the project already has', async () => {
+    const dir = await nest('modules/dep');
+    // The project itself has the submodule, and its .gitmodules asks git to look inside.
+    const sha = (await runGit(['rev-parse', 'HEAD'], { cwd: dir })).trim();
+    await runGit(['update-index', '--add', '--cacheinfo', `160000,${sha},modules/dep`], { cwd: repo() });
+    await writeFile(path.join(repo(), '.gitmodules'), '[submodule "dep"]\n\tpath = modules/dep\n\turl = https://github.com/sec/dep\n\tignore = none\n');
+    await runGit(['add', '.gitmodules'], { cwd: repo() });
+    await runGit(['commit', '-q', '-m', 'submodule'], { cwd: repo(), author: { name: 's', email: 's@s' } });
+    await rm(nestedMarker(), { force: true });
+
+    const status = await dev.get(`/api/workspaces/${wsId}/git/status`);
+    expect(status.json().files).toEqual([]);
+    expect((await dev.post(`/api/workspaces/${wsId}/git/commit`, { message: 'nothing' })).statusCode).toBe(400);
+    await writeFile(path.join(repo(), 'app.js'), 'console.log(5);\n');
+    const commit = await dev.post(`/api/workspaces/${wsId}/git/commit`, { message: 'beside a submodule' });
+    expect(commit.statusCode, commit.body).toBe(200);
+    await writeFile(path.join(repo(), 'app.js'), 'console.log(6);\n');
+    expect((await dev.post(`/api/workspaces/${wsId}/git/discard`, { path: 'app.js' })).statusCode).toBe(200);
+    await dev.post(`/api/workspaces/${wsId}/git/discard`, { path: 'modules/dep' });
+    expect((await dev.post(`/api/workspaces/${wsId}/git/checkout`, { branch: 'feature/other', create: true })).statusCode).toBe(200);
+    expect((await dev.post(`/api/workspaces/${wsId}/git/checkout`, { branch: 'feature/x' })).statusCode).toBe(200);
+    expect((await dev.post(`/api/workspaces/${wsId}/git/reset`, { to: 'head' })).statusCode).toBe(200);
+
+    expect(await exists(nestedMarker())).toBe(false);
+    expect(await gitlinks(repo())).toEqual(['modules/dep']); // still the project's submodule
   });
 });
